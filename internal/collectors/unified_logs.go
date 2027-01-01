@@ -1,15 +1,20 @@
 package collectors
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
-	"os"
-	"os/exec"
+	"errors"
+	"fmt"
+	"io"
 	"path/filepath"
 	"time"
 
 	"github.com/plonxyz/triagectl/internal/models"
+	"github.com/plonxyz/triagectl/internal/syscmd"
 )
+
+const maxLogEntries = 5000 // per category
 
 type UnifiedLogsCollector struct{}
 
@@ -18,7 +23,7 @@ func (c *UnifiedLogsCollector) Name() string        { return "Unified Logs" }
 func (c *UnifiedLogsCollector) Description() string { return "Collects recent unified log entries" }
 func (c *UnifiedLogsCollector) RequiresRoot() bool  { return false }
 
-// logEntry represents a single entry from `log show --style json`
+// logEntry represents a single entry from `log show --style ndjson`
 type logEntry struct {
 	Timestamp        string `json:"timestamp"`
 	EventMessage     string `json:"eventMessage"`
@@ -30,86 +35,109 @@ type logEntry struct {
 	ProcessID        int    `json:"processID"`
 }
 
-func (c *UnifiedLogsCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-	var artifacts []models.Artifact
+func (e logEntry) time() time.Time {
+	t, err := time.Parse("2006-01-02 15:04:05.999999-0700", e.Timestamp)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
 
-	predicates := []struct {
-		name      string
-		predicate string
-	}{
+func (c *UnifiedLogsCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
+	var arts []models.Artifact
+	var p problems
+	for _, cat := range []struct{ name, predicate string }{
 		{"security", `eventMessage CONTAINS "authentication" OR eventMessage CONTAINS "login" OR eventMessage CONTAINS "sudo"`},
 		{"network", `eventMessage CONTAINS "connection" OR eventMessage CONTAINS "network" OR process == "mDNSResponder"`},
 		{"process", `eventMessage CONTAINS "exec" OR eventMessage CONTAINS "spawn" OR process == "kernel"`},
 		{"errors", `messageType == error OR messageType == fault`},
-	}
-
-	for _, pred := range predicates {
-		cmd := exec.CommandContext(ctx, "log", "show",
-			"--style", "json",
-			"--last", "1h",
-			"--predicate", pred.predicate,
-		)
-
-		output, err := cmd.Output()
-		if err != nil {
-			continue
-		}
-
-		var entries []logEntry
-		if err := json.Unmarshal(output, &entries); err != nil {
-			continue
-		}
-
-		maxLogs := 100
-		if len(entries) > maxLogs {
-			entries = entries[len(entries)-maxLogs:]
-		}
-
-		for _, entry := range entries {
-			process := filepath.Base(entry.ProcessImagePath)
-
-			// Parse timestamp for EventTime
-			var eventTime *time.Time
-			if entry.Timestamp != "" {
-				for _, layout := range []string{
-					"2006-01-02 15:04:05.000000-0700",
-					"2006-01-02 15:04:05.000000+0000",
-					time.RFC3339,
-				} {
-					if t, err := time.Parse(layout, entry.Timestamp); err == nil {
-						eventTime = &t
-						break
-					}
-				}
+	} {
+		entries, seen, err := c.show(ctx, cat.predicate)
+		p.add(logNote(cat.name, entries, seen, err))
+		for _, e := range entries {
+			data := map[string]interface{}{
+				"category": cat.name, "event_message": e.EventMessage, "message_type": e.MessageType,
+				"process": filepath.Base(e.ProcessImagePath), "process_path": e.ProcessImagePath,
+				"subsystem": e.Subsystem, "pid": e.ProcessID, "timestamp": e.Timestamp,
 			}
-
-			artifact := models.Artifact{
-				Timestamp:    time.Now(),
-				CollectorID:  c.ID(),
-				ArtifactType: "unified_log_" + pred.name,
-				Hostname:     hostname,
-				EventTime:    eventTime,
-				Data: map[string]interface{}{
-					"category":      pred.name,
-					"event_message": entry.EventMessage,
-					"message_type":  entry.MessageType,
-					"process":       process,
-					"process_path":  entry.ProcessImagePath,
-					"subsystem":     entry.Subsystem,
-					"pid":           entry.ProcessID,
-					"timestamp":     entry.Timestamp,
-				},
-				Metadata: models.ArtifactMetadata{
-					Success:      true,
-					RequiresRoot: false,
-					CollectedAt:  time.Now().Format(time.RFC3339),
-				},
+			a := artifact(c, "unified_log_"+cat.name, "", nil, data)
+			if t := e.time(); !t.IsZero() {
+				a.EventTime = &t
+				data["timestamp"] = utc(t)
 			}
-
-			artifacts = append(artifacts, artifact)
+			arts = append(arts, a)
 		}
 	}
+	return arts, p.err()
+}
 
-	return artifacts, nil
+// logNote says what is missing. The log comes with the oldest entries
+// first, so an early stop costs the newest ones.
+func logNote(category string, entries []logEntry, seen int, err error) error {
+	switch {
+	case err != nil && len(entries) > 0:
+		missing := "later ones are missing"
+		if n := seen - len(entries); n > 0 {
+			missing += fmt.Sprintf(", and so are %d before %s", n, utc(entries[0].time()))
+		}
+		return fmt.Errorf("unified log, %s: stopped at the entry of %s, %s: %w",
+			category, utc(entries[len(entries)-1].time()), missing, err)
+	case err != nil:
+		return fmt.Errorf("unified log, %s: %w", category, err)
+	case seen > len(entries):
+		return models.Notice(fmt.Sprintf("unified log, %s: %d entries in the last hour, only the newest %d were kept", category, seen, len(entries)))
+	}
+	return nil
+}
+
+func (c *UnifiedLogsCollector) show(ctx context.Context, predicate string) ([]logEntry, int, error) {
+	cmd, err := syscmd.Command(ctx, "log", "show", "--style", "ndjson", "--last", "1h", "--predicate", predicate)
+	if err != nil {
+		return nil, 0, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, 0, err
+	}
+	entries, seen, readErr := readLog(out, maxLogEntries)
+	if readErr != nil {
+		cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	switch {
+	case ctx.Err() != nil:
+		return entries, seen, ctx.Err()
+	case readErr != nil:
+		return entries, seen, readErr
+	}
+	return entries, seen, waitErr
+}
+
+// readLog reads one entry after the other, because an hour can be close
+// to a gigabyte. It keeps the newest max entries and counts all.
+func readLog(r io.Reader, max int) (kept []logEntry, seen int, err error) {
+	dec := json.NewDecoder(bufio.NewReaderSize(r, 1<<20))
+	for {
+		var e logEntry
+		if err = dec.Decode(&e); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = nil
+			}
+			break
+		}
+		if e.Timestamp == "" {
+			continue // the last line holds only the count
+		}
+		seen++
+		if kept = append(kept, e); len(kept) >= 2*max {
+			kept = append(kept[:0], kept[len(kept)-max:]...)
+		}
+	}
+	if len(kept) > max {
+		kept = kept[len(kept)-max:]
+	}
+	return kept, seen, err
 }

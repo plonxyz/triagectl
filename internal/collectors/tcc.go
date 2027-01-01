@@ -3,141 +3,117 @@ package collectors
 import (
 	"context"
 	"database/sql"
-	"fmt"
-	"os"
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/plonxyz/triagectl/internal/models"
 )
 
 type TCCCollector struct{}
 
-func (c *TCCCollector) ID() string          { return "tcc_permissions" }
-func (c *TCCCollector) Name() string        { return "TCC Privacy Permissions" }
-func (c *TCCCollector) Description() string { return "Collects Transparency, Consent, and Control database" }
-func (c *TCCCollector) RequiresRoot() bool  { return false }
+var systemTCC = "/Library/Application Support/com.apple.TCC/TCC.db" // tests replace it
+
+func (c *TCCCollector) ID() string   { return "tcc_permissions" }
+func (c *TCCCollector) Name() string { return "TCC Privacy Permissions" }
+func (c *TCCCollector) Description() string {
+	return "Collects Transparency, Consent, and Control database"
+}
+func (c *TCCCollector) RequiresRoot() bool { return false }
 
 func (c *TCCCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-	homeDir, err := os.UserHomeDir()
+	home, err := userHome()
 	if err != nil {
 		return nil, err
 	}
-
-	var artifacts []models.Artifact
-
-	// User TCC database
-	userTCC := filepath.Join(homeDir, "Library/Application Support/com.apple.TCC/TCC.db")
-	userArtifacts := c.collectTCCDatabase(userTCC, "user", hostname)
-	artifacts = append(artifacts, userArtifacts...)
-
-	// System TCC database (requires root)
-	systemTCC := "/Library/Application Support/com.apple.TCC/TCC.db"
-	systemArtifacts := c.collectTCCDatabase(systemTCC, "system", hostname)
-	artifacts = append(artifacts, systemArtifacts...)
-
-	return artifacts, nil
+	const db = "Library/Application Support/com.apple.TCC/TCC.db"
+	moved := macOSMajor() >= 27
+	kind := "user"
+	if moved {
+		kind = "user (before macOS 27)" // nobody writes to it any more
+	}
+	var p problems
+	arts, err := c.collectTCCDatabase(ctx, filepath.Join(home, db), kind)
+	if errors.Is(err, fs.ErrNotExist) && !moved {
+		err = models.Notice("no TCC database of the user at ~/" + db)
+	}
+	p.add(err)
+	system, err := c.collectTCCDatabase(ctx, systemTCC, "system")
+	p.add(err)
+	arts = append(arts, system...)
+	if moved {
+		user, err := c.fromTCCUtil(ctx, home, system)
+		p.add(err)
+		arts = append(arts, user...)
+	}
+	return arts, p.err()
 }
 
-func (c *TCCCollector) collectTCCDatabase(dbPath, dbType, hostname string) []models.Artifact {
-	var artifacts []models.Artifact
-
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		return artifacts
-	}
-
-	// Copy database to avoid lock issues
-	tmpDB := filepath.Join(os.TempDir(), fmt.Sprintf("tcc_%s_copy.db", dbType))
-	defer os.Remove(tmpDB)
-
-	input, err := os.ReadFile(dbPath)
-	if err != nil {
-		return artifacts
-	}
-
-	if err := os.WriteFile(tmpDB, input, 0600); err != nil {
-		return artifacts
-	}
-
-	db, err := sql.Open("sqlite3", tmpDB)
-	if err != nil {
-		return artifacts
-	}
-	defer db.Close()
-
-	// TCC database schema varies by macOS version, try both queries
+func (c *TCCCollector) collectTCCDatabase(ctx context.Context, path, kind string) ([]models.Artifact, error) {
+	// The columns differ between macOS versions.
 	queries := []string{
-		`SELECT service, client, client_type, auth_value, auth_reason, indirect_object_identifier, last_modified
-		 FROM access`,
-		`SELECT service, client, client_type, allowed, prompt_count, last_modified
-		 FROM access`,
+		`SELECT service, client, client_type, auth_value, auth_reason, indirect_object_identifier, last_modified FROM access ORDER BY last_modified DESC`,
+		`SELECT service, client, client_type, allowed, prompt_count, last_modified FROM access ORDER BY last_modified DESC`,
 	}
-
-	var rows *sql.Rows
-	for _, query := range queries {
-		rows, err = db.Query(query)
-		if err == nil {
-			break
+	if kind == "system" {
+		// Since macOS 27, permissions that an MDM server set can be in a
+		// table of their own. In the database of a user, such a table
+		// would be a trap.
+		queries = append([]string{`SELECT service, client, client_type, auth_value, auth_reason, indirect_object_identifier, last_modified, NULL AS admin_auth_value FROM access
+			UNION ALL SELECT service, client, client_type, auth_value, auth_reason, indirect_object_identifier, last_modified, admin_auth_value FROM managed_overrides
+			ORDER BY last_modified DESC`}, queries...)
+	}
+	return queryRows(ctx, newQuota(), database{path, []string{"access"}, queries, func(rows *sql.Rows) (models.Artifact, error) {
+		columns, err := rows.Columns()
+		if err != nil {
+			return models.Artifact{}, err
 		}
-	}
-
-	if err != nil || rows == nil {
-		return artifacts
-	}
-	defer rows.Close()
-
-	columns, _ := rows.Columns()
-
-	for rows.Next() {
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
+		values, ptrs := make([]interface{}, len(columns)), make([]interface{}, len(columns))
 		for i := range values {
-			valuePtrs[i] = &values[i]
+			ptrs[i] = &values[i]
 		}
-
-		if err := rows.Scan(valuePtrs...); err != nil {
-			continue
+		if err := rows.Scan(ptrs...); err != nil {
+			return models.Artifact{}, err
 		}
-
-		data := map[string]interface{}{
-			"database_type": dbType,
-		}
-
+		data := map[string]interface{}{"database_type": kind, "decision": "unknown"}
+		var modified *time.Time
 		for i, col := range columns {
-			val := values[i]
-			switch v := val.(type) {
-			case []byte:
-				data[col] = string(v)
-			case int64:
-				if col == "last_modified" {
-					// TCC stores Unix timestamp
-					data[col] = time.Unix(v, 0).Format(time.RFC3339)
-				} else {
-					data[col] = v
-				}
-			default:
-				data[col] = v
+			v := values[i]
+			if b, ok := v.([]byte); ok {
+				v = string(b)
 			}
+			n, isInt := v.(int64)
+			switch {
+			case col == "admin_auth_value" && !isInt:
+				continue
+			case col == "admin_auth_value":
+				data["database_type"] = kind + " (managed)"
+				data["admin_decision"] = tccDecision(n)
+			case col == "last_modified" && isInt:
+				t := time.Unix(n, 0).UTC()
+				modified, v = &t, utc(t)
+			case col == "auth_value" && isInt:
+				data["decision"] = tccDecision(n)
+			case col == "allowed" && isInt:
+				data["decision"] = map[bool]string{true: "allowed", false: "denied"}[n != 0]
+			}
+			data[col] = v
 		}
+		return artifact(c, "tcc_permission", path, modified, data), nil
+	}})
+}
 
-		artifact := models.Artifact{
-			Timestamp:    time.Now(),
-			CollectorID:  c.ID(),
-			ArtifactType: "tcc_permission",
-			Hostname:     hostname,
-			Data:         data,
-			Metadata: models.ArtifactMetadata{
-				Success:      true,
-				RequiresRoot: dbType == "system",
-				SourcePath:   dbPath,
-				CollectedAt:  time.Now().Format(time.RFC3339),
-			},
-		}
-
-		artifacts = append(artifacts, artifact)
+func tccDecision(authValue int64) string {
+	switch authValue {
+	case 0:
+		return "denied"
+	case 2:
+		return "allowed"
+	case 3:
+		return "limited"
+	case 5:
+		return "allowed for this session"
 	}
-
-	return artifacts
+	return "unknown"
 }

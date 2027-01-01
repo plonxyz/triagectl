@@ -4,6 +4,7 @@ import "time"
 
 // Artifact represents a collected forensic artifact
 type Artifact struct {
+	ID           int64                  `json:"-"` // row in the SQLite output
 	Timestamp    time.Time              `json:"timestamp"`
 	CollectorID  string                 `json:"collector_id"`
 	ArtifactType string                 `json:"artifact_type"`
@@ -35,7 +36,21 @@ type CollectionResult struct {
 	StartedAt   time.Time
 }
 
-// SeverityInfo returns a human-readable severity level from risk score
+// Status sums up how complete the result is: ok, limited (only what
+// macOS does not give away is missing), incomplete or failed.
+func (r CollectionResult) Status() string {
+	switch {
+	case r.Error == nil:
+		return "ok"
+	case IsNotice(r.Error):
+		return "limited"
+	case len(r.Artifacts) > 0:
+		return "incomplete"
+	}
+	return "failed"
+}
+
+// SeverityFromScore returns a human-readable severity level from risk score
 func SeverityFromScore(score int) string {
 	switch {
 	case score >= 80:

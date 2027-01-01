@@ -22,36 +22,27 @@ func Summarize(a models.Artifact) string {
 	case "user_crontab", "system_cron":
 		return fmt.Sprintf("Cron job: %s", getString(d, "entry"))
 	case "at_job":
-		return fmt.Sprintf("At job: %s", getString(d, "job_id"))
+		return fmt.Sprintf("At job: %s", getString(d, "entry"))
 
 	// Security posture
 	case "gatekeeper_status":
-		if getBool(d, "enabled") {
-			return "Gatekeeper: enabled"
-		}
-		return "Gatekeeper: DISABLED"
+		return "Gatekeeper: " + securityState(d)
 	case "sip_status":
-		if getBool(d, "enabled") {
-			return "SIP: enabled"
-		}
-		return "SIP: DISABLED"
+		return "SIP: " + securityState(d)
 	case "xprotect_version":
 		return fmt.Sprintf("XProtect version: %s", getString(d, "version"))
 	case "firewall_status":
-		if getBool(d, "enabled") {
-			return "Firewall: enabled"
-		}
-		return "Firewall: DISABLED"
+		return "Firewall: " + securityState(d)
 	case "filevault_status":
-		if getBool(d, "enabled") {
-			return "FileVault: enabled"
-		}
-		return "FileVault: DISABLED"
+		return "FileVault: " + securityState(d)
 	case "apfs_encryption":
-		if getBool(d, "encrypted") {
-			return "APFS encryption: enabled"
+		switch d["encrypted"] {
+		case true:
+			return "APFS encryption of user data: enabled"
+		case false:
+			return "APFS encryption of user data: DISABLED"
 		}
-		return "APFS encryption: not detected"
+		return "APFS encryption of user data: unknown"
 
 	// Process
 	case "running_process":
@@ -72,13 +63,13 @@ func Summarize(a models.Artifact) string {
 
 	// User activity
 	case "safari_history", "chrome_history":
-		return fmt.Sprintf("Visit: %s (%s)", getString(d, "title"), truncate(getString(d, "url"), 60))
+		return fmt.Sprintf("Visit: %s (%s)", getString(d, "title"), getString(d, "url"))
 	case "bash_history", "zsh_history":
-		return fmt.Sprintf("Shell: %s", truncate(getString(d, "command"), 80))
+		return fmt.Sprintf("Shell: %s", getString(d, "command"))
 	case "recent_file":
 		return fmt.Sprintf("Recent file: %s", getString(d, "name"))
 	case "quarantine_event":
-		return fmt.Sprintf("Quarantine: %s from %s", getString(d, "agent_name"), truncate(getString(d, "origin_url"), 60))
+		return fmt.Sprintf("Quarantine: %s from %s", getString(d, "agent_name"), getString(d, "origin_url"))
 	case "app_usage":
 		return fmt.Sprintf("App usage: %s", getString(d, "app_name"))
 
@@ -86,7 +77,7 @@ func Summarize(a models.Artifact) string {
 	case "ssh_private_key", "ssh_public_key":
 		return fmt.Sprintf("SSH key: %s (%s)", getString(d, "path"), getString(d, "key_type"))
 	case "ssh_authorized_key":
-		return fmt.Sprintf("Authorized key: %s", truncate(getString(d, "key"), 50))
+		return fmt.Sprintf("Authorized key: %s", getString(d, "key"))
 	case "ssh_known_host":
 		entry := getString(d, "entry")
 		host := entry
@@ -97,21 +88,21 @@ func Summarize(a models.Artifact) string {
 
 	// Extensions
 	case "system_extension":
-		return fmt.Sprintf("System extension: %s", getString(d, "identifier"))
+		return fmt.Sprintf("System extension: %s", firstString(d, "identifier", "raw_line"))
 	case "kernel_extension":
-		return fmt.Sprintf("Kernel extension: %s", getString(d, "name"))
+		return fmt.Sprintf("Kernel extension: %s", firstString(d, "name", "raw_line"))
 	case "library_extension":
 		return fmt.Sprintf("Library extension: %s", getString(d, "name"))
 
 	// Environment
 	case "env_variable_suspicious":
-		return fmt.Sprintf("Suspicious env: %s=%s (%s)", getString(d, "key"), truncate(getString(d, "value"), 40), getString(d, "suspicious_reason"))
+		return fmt.Sprintf("Suspicious env: %s=%s (%s)", getString(d, "key"), getString(d, "value"), getString(d, "suspicious_reason"))
 	case "env_variable":
 		return fmt.Sprintf("Env: %s", getString(d, "key"))
 
 	// TCC
 	case "tcc_permission":
-		return fmt.Sprintf("TCC: %s granted to %s", getString(d, "service"), getString(d, "client"))
+		return fmt.Sprintf("TCC: %s %s for %s", getString(d, "service"), getString(d, "decision"), getString(d, "client"))
 
 	// Apps
 	case "system_application", "user_application":
@@ -129,9 +120,9 @@ func Summarize(a models.Artifact) string {
 		}
 		proc := getString(d, "process")
 		if proc != "" {
-			return fmt.Sprintf("[%s] %s: %s", getString(d, "category"), proc, truncate(msg, 60))
+			return fmt.Sprintf("[%s] %s: %s", getString(d, "category"), proc, msg)
 		}
-		return fmt.Sprintf("[%s] %s", getString(d, "category"), truncate(msg, 60))
+		return fmt.Sprintf("[%s] %s", getString(d, "category"), msg)
 
 	// System info
 	case "system_info":
@@ -153,18 +144,27 @@ func getString(d map[string]interface{}, key string) string {
 	return ""
 }
 
-func getBool(d map[string]interface{}, key string) bool {
-	if v, ok := d[key]; ok {
-		if b, ok := v.(bool); ok {
-			return b
-		}
+// securityState names the state of a protection. A missing value means
+// that the answer of macOS was not understood, not that it is off.
+func securityState(d map[string]interface{}) string {
+	if d["state"] == "custom" {
+		return "PARTLY DISABLED"
 	}
-	return false
+	switch d["enabled"] {
+	case true:
+		return "enabled"
+	case false:
+		return "DISABLED"
+	}
+	return "unknown"
 }
 
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
+// firstString returns the first of the values that is not empty.
+func firstString(d map[string]interface{}, keys ...string) string {
+	for _, k := range keys {
+		if s := getString(d, k); s != "" {
+			return s
+		}
 	}
-	return s[:maxLen-3] + "..."
+	return ""
 }

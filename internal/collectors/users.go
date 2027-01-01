@@ -3,9 +3,9 @@ package collectors
 import (
 	"context"
 	"os"
-	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/plonxyz/triagectl/internal/models"
 )
@@ -18,88 +18,87 @@ func (c *UserAccountsCollector) Description() string { return "Collects local us
 func (c *UserAccountsCollector) RequiresRoot() bool  { return false }
 
 func (c *UserAccountsCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-
-	// Get list of users from /Users directory
-	users := c.getLocalUsers()
-
-	var artifacts []models.Artifact
-
-	for _, username := range users {
-		userInfo := c.getUserInfo(username)
-
-		artifact := models.Artifact{
-			Timestamp:    time.Now(),
-			CollectorID:  c.ID(),
-			ArtifactType: "user_account",
-			Hostname:     hostname,
-			Data:         userInfo,
-			Metadata: models.ArtifactMetadata{
-				Success:      true,
-				RequiresRoot: false,
-				CollectedAt:  time.Now().Format(time.RFC3339),
-			},
+	var p problems
+	users := parseUsers(p.output(ctx, "dscl", ".", "-readall", "/Users",
+		"UniqueID", "RealName", "UserShell", "NFSHomeDirectory", "IsHidden"))
+	var homes []string
+	for _, e := range p.folder("/Users").entries {
+		if e.IsDir() {
+			homes = append(homes, e.Name())
 		}
-
-		artifacts = append(artifacts, artifact)
 	}
-
-	return artifacts, nil
+	return accountArtifacts(c, users, homes), p.err()
 }
 
-func (c *UserAccountsCollector) getLocalUsers() []string {
-	entries, err := os.ReadDir("/Users")
-	if err != nil {
-		return nil
+// accountArtifacts leaves out no account. Service accounts of macOS are
+// only marked, because a hidden account can look like one.
+func accountArtifacts(c Collector, users []userRecord, homes []string) []models.Artifact {
+	var arts []models.Artifact
+	known := map[string]bool{}
+	for _, u := range users {
+		known[u.Home] = true
+		_, err := os.Stat(u.Home)
+		arts = append(arts, artifact(c, "user_account", "", nil, map[string]interface{}{
+			"username": u.Name, "uid": strconv.Itoa(u.UID), "real_name": u.RealName, "shell": u.Shell,
+			"home_dir": u.Home, "home_exists": err == nil, "hidden": u.Hidden, "account_exists": true,
+			"service_account": u.isService(),
+		}))
 	}
-
-	var users []string
-	for _, entry := range entries {
-		if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") && entry.Name() != "Shared" {
-			users = append(users, entry.Name())
+	// A home directory without an account can belong to a deleted user.
+	for _, name := range homes {
+		home := filepath.Join("/Users", name)
+		if name != ".localized" && name != "Shared" && !known[home] {
+			arts = append(arts, artifact(c, "user_account", "", nil, map[string]interface{}{
+				"username": name, "home_dir": home, "home_exists": true, "account_exists": false, "service_account": false,
+			}))
 		}
+	}
+	return arts
+}
+
+type userRecord struct {
+	Name, RealName, Shell, Home string
+	UID                         int
+	Hidden                      bool
+}
+
+// isService reports whether this looks like a service account of macOS:
+// its usual name, a low number but not that of root, no login, no place
+// in /Users, and not hidden.
+func (u userRecord) isService() bool {
+	shell := filepath.Base(u.Shell)
+	return (strings.HasPrefix(u.Name, "_") || u.Name == "daemon" || u.Name == "nobody") &&
+		u.UID < 500 && u.UID != 0 && !u.Hidden &&
+		(shell == "false" || shell == "nologin") && !strings.HasPrefix(u.Home, "/Users/")
+}
+
+// parseUsers reads the output of dscl -readall. Records are separated
+// by "-"; a value with spaces follows on the next line.
+func parseUsers(out string) []userRecord {
+	var users []userRecord
+	for _, record := range strings.Split("\n"+out, "\n-\n") {
+		values := map[string]string{}
+		key := ""
+		for _, line := range strings.Split(record, "\n") {
+			if strings.HasPrefix(line, " ") && key != "" {
+				values[key] = strings.TrimSpace(values[key] + line)
+				continue
+			}
+			k, v, _ := strings.Cut(strings.TrimPrefix(line, "dsAttrTypeNative:"), ":")
+			key = k
+			values[key] = strings.TrimSpace(v)
+		}
+		names := strings.Fields(values["RecordName"])
+		if len(names) == 0 {
+			continue
+		}
+		uid, _ := strconv.Atoi(values["UniqueID"])
+		hidden := strings.ToLower(values["IsHidden"])
+		home, _, _ := strings.Cut(values["NFSHomeDirectory"], " /") // can have several values
+		users = append(users, userRecord{
+			Name: names[0], RealName: values["RealName"], Shell: values["UserShell"], Home: home,
+			UID: uid, Hidden: hidden == "1" || hidden == "yes" || hidden == "true",
+		})
 	}
 	return users
-}
-
-func (c *UserAccountsCollector) getUserInfo(username string) map[string]interface{} {
-	info := map[string]interface{}{
-		"username":  username,
-		"home_dir":  "/Users/" + username,
-	}
-
-	// Try to get user ID and full name via dscl
-	cmd := exec.Command("dscl", ".", "-read", "/Users/"+username)
-	output, err := cmd.Output()
-	if err == nil {
-		lines := strings.Split(string(output), "\n")
-		for _, line := range lines {
-			if strings.HasPrefix(line, "UniqueID:") {
-				parts := strings.Fields(line)
-				if len(parts) >= 2 {
-					info["uid"] = parts[1]
-				}
-			} else if strings.HasPrefix(line, "RealName:") {
-				realName := strings.TrimPrefix(line, "RealName:")
-				realName = strings.TrimSpace(realName)
-				if realName != "" {
-					info["real_name"] = realName
-				}
-			} else if strings.HasPrefix(line, "UserShell:") {
-				parts := strings.Fields(line)
-				if len(parts) >= 2 {
-					info["shell"] = parts[1]
-				}
-			}
-		}
-	}
-
-	// Check if user home directory exists
-	if _, err := os.Stat("/Users/" + username); err == nil {
-		info["home_exists"] = true
-	} else {
-		info["home_exists"] = false
-	}
-
-	return info
 }

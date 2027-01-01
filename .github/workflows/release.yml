@@ -6,47 +6,76 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # Oldest macOS that Go 1.26 supports
+  MACOSX_DEPLOYMENT_TARGET: '12.0'
+  CGO_CFLAGS: -O2 -g -mmacosx-version-min=12.0
+  CGO_LDFLAGS: -mmacosx-version-min=12.0
 
 jobs:
   build:
-    runs-on: macos-latest
     strategy:
       matrix:
-        goarch: [amd64, arm64]
+        include:
+          - goarch: arm64
+            runner: macos-15
+          - goarch: amd64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      BINARY: triagectl-darwin-${{ matrix.goarch }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: '1.22'
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: false
+
+      - name: Test
+        run: go vet ./... && go test ./...
 
       - name: Build
         env:
-          GOOS: darwin
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 1
-        run: |
-          go build -ldflags="-s -w -X main.version=${{ github.ref_name }}" \
-            -o triagectl-darwin-${{ matrix.goarch }} ./cmd/triagectl
+        run: go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o "$BINARY" ./cmd/triagectl
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Start the binary
+        run: |
+          test "$("./$BINARY" --version)" = "triagectl ${GITHUB_REF_NAME}"
+          "./$BINARY" --list
+          "./$BINARY" --collectors system_info,running_processes --html --csv --timeline --output "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: triagectl-darwin-${{ matrix.goarch }}
-          path: triagectl-darwin-${{ matrix.goarch }}
+          name: ${{ env.BINARY }}
+          path: ${{ env.BINARY }}
+          if-no-files-found: error
 
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Checksums
+        run: sha256sum triagectl-darwin-* | tee SHA256SUMS
+
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: |
-            triagectl-darwin-amd64/triagectl-darwin-amd64
-            triagectl-darwin-arm64/triagectl-darwin-arm64
+            triagectl-darwin-amd64
+            triagectl-darwin-arm64
+            SHA256SUMS
+          fail_on_unmatched_files: true
           generate_release_notes: true

@@ -2,207 +2,91 @@ package collectors
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
+	"syscall"
 
+	"github.com/plonxyz/triagectl/internal/evidence"
 	"github.com/plonxyz/triagectl/internal/models"
+	"github.com/plonxyz/triagectl/internal/syscmd"
 )
 
 type ScheduledTasksCollector struct{}
 
-func (c *ScheduledTasksCollector) ID() string          { return "scheduled_tasks" }
-func (c *ScheduledTasksCollector) Name() string        { return "Scheduled Tasks (Cron)" }
-func (c *ScheduledTasksCollector) Description() string { return "Collects cron jobs and scheduled tasks" }
-func (c *ScheduledTasksCollector) RequiresRoot() bool  { return false }
+func (c *ScheduledTasksCollector) ID() string   { return "scheduled_tasks" }
+func (c *ScheduledTasksCollector) Name() string { return "Scheduled Tasks (Cron)" }
+func (c *ScheduledTasksCollector) Description() string {
+	return "Collects cron jobs and scheduled tasks"
+}
+func (c *ScheduledTasksCollector) RequiresRoot() bool { return false }
 
 func (c *ScheduledTasksCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
+	var arts []models.Artifact
+	var p problems
+
+	r, err := syscmd.Run(ctx, "crontab", "-l")
+	if err != nil && !strings.Contains(err.Error(), "no crontab for") {
+		p.add(err)
+	}
+	q := newQuota()
+	own, missing := entryLines(ctx, q.source(), r.Stdout)
+	if missing > 0 {
+		p.add(fmt.Errorf("crontab has too many entries; the last %d are missing", missing))
+	}
+	for _, l := range own {
+		arts = append(arts, artifact(c, "user_crontab", "", nil, map[string]interface{}{
+			"line_number": l.number, "entry": l.text, "user": os.Getenv("USER"),
+		}))
 	}
 
-	var artifacts []models.Artifact
+	paths := []string{"/etc/crontab", "/etc/cron.d", "/etc/periodic/daily", "/etc/periodic/weekly", "/etc/periodic/monthly"}
+	if home, err := userHome(); err != nil {
+		p.add(err)
+	} else {
+		paths = append(paths, filepath.Join(home, ".periodic"))
+	}
+	for _, path := range paths {
+		arts = append(arts, c.cronFiles(ctx, &p, q, path)...)
+	}
 
-	// User crontab
-	cmd := exec.Command("crontab", "-l")
-	output, err := cmd.Output()
-	if err == nil {
-		lines := strings.Split(string(output), "\n")
-		for i, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-
-			artifact := models.Artifact{
-				Timestamp:    time.Now(),
-				CollectorID:  c.ID(),
-				ArtifactType: "user_crontab",
-				Hostname:     hostname,
-				Data: map[string]interface{}{
-					"line_number": i + 1,
-					"entry":       line,
-					"user":        os.Getenv("USER"),
-				},
-				Metadata: models.ArtifactMetadata{
-					Success:      true,
-					RequiresRoot: false,
-					CollectedAt:  time.Now().Format(time.RFC3339),
-				},
-			}
-
-			artifacts = append(artifacts, artifact)
+	for _, l := range strings.Split(p.output(ctx, "atq"), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			arts = append(arts, artifact(c, "at_job", "", nil, map[string]interface{}{"entry": l}))
 		}
 	}
-
-	// System crontabs (may require root)
-	systemCronPaths := []string{
-		"/etc/crontab",
-		"/etc/cron.d",
-		"/etc/periodic/daily",
-		"/etc/periodic/weekly",
-		"/etc/periodic/monthly",
-	}
-
-	for _, cronPath := range systemCronPaths {
-		cronArtifacts := c.collectCronFiles(cronPath, hostname)
-		artifacts = append(artifacts, cronArtifacts...)
-	}
-
-	// User periodic tasks
-	userPeriodic := filepath.Join(homeDir, ".periodic")
-	if info, err := os.Stat(userPeriodic); err == nil && info.IsDir() {
-		periodicArtifacts := c.collectCronFiles(userPeriodic, hostname)
-		artifacts = append(artifacts, periodicArtifacts...)
-	}
-
-	// at jobs (atq command)
-	cmd = exec.Command("atq")
-	output, err = cmd.Output()
-	if err == nil {
-		lines := strings.Split(string(output), "\n")
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-
-			artifact := models.Artifact{
-				Timestamp:    time.Now(),
-				CollectorID:  c.ID(),
-				ArtifactType: "at_job",
-				Hostname:     hostname,
-				Data: map[string]interface{}{
-					"entry": line,
-				},
-				Metadata: models.ArtifactMetadata{
-					Success:      true,
-					RequiresRoot: false,
-					CollectedAt:  time.Now().Format(time.RFC3339),
-				},
-			}
-
-			artifacts = append(artifacts, artifact)
-		}
-	}
-
-	return artifacts, nil
+	return arts, p.err()
 }
 
-func (c *ScheduledTasksCollector) collectCronFiles(cronPath, hostname string) []models.Artifact {
-	var artifacts []models.Artifact
-
-	info, err := os.Stat(cronPath)
-	if err != nil {
-		return artifacts
+// cronFiles returns the entries of a file or of all files in a directory.
+func (c *ScheduledTasksCollector) cronFiles(ctx context.Context, p *problems, q *quota, path string) []models.Artifact {
+	files := []string{path}
+	d, err := evidence.OpenDir(path)
+	switch {
+	case err == nil:
+		d.Close()
+		files = nil
+		for _, e := range p.folder(path).entries {
+			if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+				files = append(files, filepath.Join(path, e.Name()))
+			}
+		}
+	case !errors.Is(err, syscall.ENOTDIR): // ENOTDIR: a file
+		p.add(err)
+		return nil
 	}
-
-	if info.IsDir() {
-		// Directory - read all files
-		entries, err := os.ReadDir(cronPath)
-		if err != nil {
-			return artifacts
-		}
-
-		for _, entry := range entries {
-			if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-				continue
+	var arts []models.Artifact
+	for _, file := range files {
+		lines, link := p.entryLines(ctx, q, file)
+		for _, l := range lines {
+			data := map[string]interface{}{"file": filepath.Base(file), "path": file, "line_number": l.number, "entry": l.text}
+			if link != "" {
+				data["symlink_target"] = link
 			}
-
-			fullPath := filepath.Join(cronPath, entry.Name())
-			content, err := os.ReadFile(fullPath)
-			if err != nil {
-				continue
-			}
-
-			lines := strings.Split(string(content), "\n")
-			for i, line := range lines {
-				line = strings.TrimSpace(line)
-				if line == "" || strings.HasPrefix(line, "#") {
-					continue
-				}
-
-				artifact := models.Artifact{
-					Timestamp:    time.Now(),
-					CollectorID:  c.ID(),
-					ArtifactType: "system_cron",
-					Hostname:     hostname,
-					Data: map[string]interface{}{
-						"file":        entry.Name(),
-						"path":        fullPath,
-						"line_number": i + 1,
-						"entry":       line,
-					},
-					Metadata: models.ArtifactMetadata{
-						Success:      true,
-						RequiresRoot: true,
-						SourcePath:   fullPath,
-						CollectedAt:  time.Now().Format(time.RFC3339),
-					},
-				}
-
-				artifacts = append(artifacts, artifact)
-			}
-		}
-	} else {
-		// Single file
-		content, err := os.ReadFile(cronPath)
-		if err != nil {
-			return artifacts
-		}
-
-		lines := strings.Split(string(content), "\n")
-		for i, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-
-			artifact := models.Artifact{
-				Timestamp:    time.Now(),
-				CollectorID:  c.ID(),
-				ArtifactType: "system_cron",
-				Hostname:     hostname,
-				Data: map[string]interface{}{
-					"path":        cronPath,
-					"line_number": i + 1,
-					"entry":       line,
-				},
-				Metadata: models.ArtifactMetadata{
-					Success:      true,
-					RequiresRoot: true,
-					SourcePath:   cronPath,
-					CollectedAt:  time.Now().Format(time.RFC3339),
-				},
-			}
-
-			artifacts = append(artifacts, artifact)
+			arts = append(arts, artifact(c, "system_cron", file, nil, data))
 		}
 	}
-
-	return artifacts
+	return arts
 }

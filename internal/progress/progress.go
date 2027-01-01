@@ -2,7 +2,9 @@ package progress
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -11,66 +13,66 @@ import (
 
 // Tracker displays a progress bar when stdout is a TTY, line-by-line otherwise
 type Tracker struct {
-	mu       sync.Mutex
-	total    int
-	done     int
-	failed   int
-	current  string
-	isTTY    bool
+	mu      sync.Mutex
+	out     io.Writer
+	total   int
+	done    int
+	failed  int
+	running []collector // in the order in which they were started
+	isTTY   bool
+	width   func() int
 }
+
+type collector struct{ id, name string }
 
 // NewTracker creates a progress tracker
-func NewTracker(total int) *Tracker {
-	return &Tracker{
-		total: total,
-		isTTY: isTerminal(),
-	}
-}
-
-func isTerminal() bool {
-	_, err := unix.IoctlGetWinsize(int(os.Stdout.Fd()), unix.TIOCGWINSZ)
-	return err == nil
-}
-
-// Start prints the current collector being run (non-TTY mode)
-func (t *Tracker) Start(collectorName string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.current = collectorName
-	if t.isTTY {
-		t.render()
-	} else {
-		fmt.Printf("  [*] Running: %s\n", collectorName)
-	}
-}
-
-// Success marks a collector as complete
-func (t *Tracker) Success(collectorID string, count int) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.done++
-	if t.isTTY {
-		t.render()
-	} else {
-		if count > 0 {
-			fmt.Printf("  [+] %s: collected %d artifacts\n", collectorID, count)
-		} else {
-			fmt.Printf("  [+] %s: no artifacts found\n", collectorID)
+func NewTracker(out io.Writer, total int) *Tracker {
+	t := &Tracker{out: out, total: total}
+	if f, ok := out.(*os.File); ok {
+		t.width = func() int {
+			if size, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil {
+				return int(size.Col)
+			}
+			return -1
 		}
+		t.isTTY = t.width() >= 0
 	}
+	return t
 }
 
-// Fail marks a collector as failed
-func (t *Tracker) Fail(collectorID string, err error) {
+// Start shows a collector as running.
+func (t *Tracker) Start(id, name string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.done++
-	t.failed++
+	t.running = append(t.running, collector{id, name})
 	if t.isTTY {
 		t.render()
 	} else {
-		fmt.Printf("  [!] %s failed: %v\n", collectorID, err)
+		fmt.Fprintf(t.out, "  [*] Running: %s\n", name)
 	}
+}
+
+// Done marks a collector as finished. status is the one of
+// models.CollectionResult; the caller prints the reasons.
+func (t *Tracker) Done(id string, count int, status string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.done++
+	t.running = slices.DeleteFunc(t.running, func(c collector) bool { return c.id == id })
+	sign := "+"
+	if status == "incomplete" || status == "failed" {
+		t.failed++
+		sign = "!"
+	}
+	if t.isTTY {
+		t.render()
+		return
+	}
+	note := ""
+	if status != "ok" {
+		note = " (" + status + ")"
+	}
+	fmt.Fprintf(t.out, "  [%s] %s: %d artifacts%s\n", sign, id, count, note)
 }
 
 // Finish clears the progress line (TTY mode)
@@ -78,38 +80,33 @@ func (t *Tracker) Finish() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.isTTY {
-		// Clear the line
-		fmt.Print("\r\033[K")
+		fmt.Fprint(t.out, "\r\033[K")
 	}
 }
 
 func (t *Tracker) render() {
-	barWidth := 30
-	completed := t.done
 	if t.total == 0 {
 		return
 	}
-	filled := (completed * barWidth) / t.total
-	if filled > barWidth {
-		filled = barWidth
-	}
-	bar := strings.Repeat("=", filled)
-	if filled < barWidth {
+	const barWidth = 30
+	bar := strings.Repeat("=", min(t.done*barWidth/t.total, barWidth))
+	if len(bar) < barWidth {
 		bar += ">"
-		bar += strings.Repeat(" ", barWidth-filled-1)
 	}
-
-	failStr := ""
+	line := fmt.Sprintf("  [%-*s] %d/%d", barWidth, bar, t.done, t.total)
 	if t.failed > 0 {
-		failStr = fmt.Sprintf(" | %d failed", t.failed)
+		line += fmt.Sprintf(" | %d incomplete", t.failed)
 	}
-
-	line := fmt.Sprintf("\r  [%s] %d/%d | Running: %s%s",
-		bar, completed, t.total, t.current, failStr)
-
-	// Truncate to terminal width if possible
-	if len(line) > 100 {
-		line = line[:100]
+	if n := len(t.running); n > 0 {
+		line += " | Running: " + t.running[n-1].name
 	}
-	fmt.Print("\033[K" + line)
+	width := t.width()
+	if width <= 0 {
+		width = 80
+	}
+	// A line that wraps cannot be overwritten.
+	if r := []rune(line); len(r) >= width {
+		line = string(r[:width-1])
+	}
+	fmt.Fprint(t.out, "\r\033[K"+line)
 }

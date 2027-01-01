@@ -2,93 +2,76 @@ package collectors
 
 import (
 	"context"
-	"os"
-	"os/exec"
+	"regexp"
 	"strings"
-	"time"
 
 	"github.com/plonxyz/triagectl/internal/models"
 )
 
 type FileVaultCollector struct{}
 
-func (c *FileVaultCollector) ID() string          { return "filevault" }
-func (c *FileVaultCollector) Name() string        { return "FileVault Status" }
-func (c *FileVaultCollector) Description() string { return "Collects FileVault disk encryption status" }
-func (c *FileVaultCollector) RequiresRoot() bool  { return false }
+func (c *FileVaultCollector) ID() string   { return "filevault" }
+func (c *FileVaultCollector) Name() string { return "FileVault Status" }
+func (c *FileVaultCollector) Description() string {
+	return "Collects FileVault disk encryption status"
+}
+func (c *FileVaultCollector) RequiresRoot() bool { return false }
 
 func (c *FileVaultCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-	var artifacts []models.Artifact
-
-	// fdesetup status
-	if a := c.collectFDESetup(ctx, hostname); a != nil {
-		artifacts = append(artifacts, *a)
+	var arts []models.Artifact
+	var p problems
+	if status := strings.TrimSpace(p.output(ctx, "fdesetup", "status")); status != "" {
+		arts = append(arts, artifact(c, "filevault_status", "", nil, map[string]interface{}{
+			"raw_status": status, "enabled": strings.Contains(status, "FileVault is On"),
+		}))
 	}
-
-	// diskutil apfs list
-	if a := c.collectAPFS(ctx, hostname); a != nil {
-		artifacts = append(artifacts, *a)
+	if out := p.output(ctx, "diskutil", "apfs", "list"); out != "" {
+		vols := apfsVolumes(out)
+		data := map[string]interface{}{"raw_output": out, "volumes": vols, "volume_count": len(vols)}
+		if enc := apfsDataEncrypted(vols); enc != nil {
+			data["encrypted"] = enc
+		}
+		arts = append(arts, artifact(c, "apfs_encryption", "", nil, data))
 	}
-
-	return artifacts, nil
+	return arts, p.err()
 }
 
-func (c *FileVaultCollector) collectFDESetup(ctx context.Context, hostname string) *models.Artifact {
-	out, err := exec.CommandContext(ctx, "fdesetup", "status").CombinedOutput()
-	if err != nil {
-		// fdesetup may fail without root but still gives status
-		if len(out) == 0 {
-			return nil
+var (
+	apfsRole  = regexp.MustCompile(`APFS Volume Disk \(Role\):\s+(\S+) \((.*)\)`)
+	apfsField = regexp.MustCompile(`^[| ]*(Name|FileVault):\s+(.*?)\s*$`)
+	apfsCase  = regexp.MustCompile(` \(Case-(in)?sensitive\)$`)
+)
+
+func apfsVolumes(out string) []map[string]interface{} {
+	var vols []map[string]interface{}
+	for _, line := range strings.Split(out, "\n") {
+		if m := apfsRole.FindStringSubmatch(line); m != nil {
+			vols = append(vols, map[string]interface{}{"device": m[1], "role": m[2]})
+		} else if m := apfsField.FindStringSubmatch(line); m != nil && len(vols) > 0 {
+			v := vols[len(vols)-1]
+			if m[1] == "Name" {
+				v["name"] = apfsCase.ReplaceAllString(m[2], "")
+			} else {
+				v["filevault"], v["encrypted"] = m[2], strings.HasPrefix(m[2], "Yes")
+			}
 		}
 	}
-
-	status := strings.TrimSpace(string(out))
-	enabled := strings.Contains(status, "FileVault is On")
-
-	return &models.Artifact{
-		Timestamp:    time.Now(),
-		CollectorID:  c.ID(),
-		ArtifactType: "filevault_status",
-		Hostname:     hostname,
-		Data: map[string]interface{}{
-			"raw_status": status,
-			"enabled":    enabled,
-		},
-		Metadata: models.ArtifactMetadata{
-			Success:     true,
-			CollectedAt: time.Now().Format(time.RFC3339),
-		},
-	}
+	return vols
 }
 
-func (c *FileVaultCollector) collectAPFS(ctx context.Context, hostname string) *models.Artifact {
-	out, err := exec.CommandContext(ctx, "diskutil", "apfs", "list").CombinedOutput()
-	if err != nil {
-		if len(out) == 0 {
-			return nil
+// apfsDataEncrypted tells whether all volumes with user data are
+// encrypted. Other volumes, such as Preboot, never are. It returns nil
+// if there is no such volume.
+func apfsDataEncrypted(vols []map[string]interface{}) interface{} {
+	var result interface{}
+	for _, v := range vols {
+		if role, _ := v["role"].(string); !strings.Contains(role, "Data") {
+			continue
+		}
+		encrypted := v["encrypted"] == true
+		if result == nil || !encrypted {
+			result = encrypted
 		}
 	}
-
-	content := string(out)
-	encrypted := strings.Contains(content, "FileVault:") && strings.Contains(content, "Yes")
-
-	// Count volumes
-	volumeCount := strings.Count(content, "APFS Volume")
-
-	return &models.Artifact{
-		Timestamp:    time.Now(),
-		CollectorID:  c.ID(),
-		ArtifactType: "apfs_encryption",
-		Hostname:     hostname,
-		Data: map[string]interface{}{
-			"raw_output":   content,
-			"encrypted":    encrypted,
-			"volume_count": volumeCount,
-		},
-		Metadata: models.ArtifactMetadata{
-			Success:     true,
-			CollectedAt: time.Now().Format(time.RFC3339),
-		},
-	}
+	return result
 }

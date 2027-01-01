@@ -3,190 +3,85 @@ package collectors
 import (
 	"context"
 	"database/sql"
-	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/plonxyz/triagectl/internal/models"
 )
 
 type BrowserHistoryCollector struct{}
 
-func (c *BrowserHistoryCollector) ID() string          { return "browser_history" }
-func (c *BrowserHistoryCollector) Name() string        { return "Browser History" }
-func (c *BrowserHistoryCollector) Description() string { return "Collects browser history from Safari and Chrome" }
-func (c *BrowserHistoryCollector) RequiresRoot() bool  { return false }
+func (c *BrowserHistoryCollector) ID() string   { return "browser_history" }
+func (c *BrowserHistoryCollector) Name() string { return "Browser History" }
+func (c *BrowserHistoryCollector) Description() string {
+	return "Collects browser history from Safari and Chrome (all profiles)"
+}
+func (c *BrowserHistoryCollector) RequiresRoot() bool { return false }
 
 func (c *BrowserHistoryCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-	homeDir, err := os.UserHomeDir()
+	home, err := userHome()
 	if err != nil {
 		return nil, err
 	}
-
-	var artifacts []models.Artifact
-
-	// Safari History
-	safariHistory := filepath.Join(homeDir, "Library/Safari/History.db")
-	safariArtifacts := c.collectSafariHistory(safariHistory, hostname)
-	artifacts = append(artifacts, safariArtifacts...)
-
-	// Chrome History
-	chromeHistory := filepath.Join(homeDir, "Library/Application Support/Google/Chrome/Default/History")
-	chromeArtifacts := c.collectChromeHistory(chromeHistory, hostname)
-	artifacts = append(artifacts, chromeArtifacts...)
-
-	return artifacts, nil
+	var p problems
+	q := newQuota()
+	arts, err := c.safari(ctx, q, filepath.Join(home, "Library/Safari/History.db"))
+	p.add(err)
+	chrome := p.folder(filepath.Join(home, "Library/Application Support/Google/Chrome"))
+	for _, name := range p.untilTimeout(ctx, chrome, func(name string) bool {
+		return name == "Default" || name == "Guest Profile" || strings.HasPrefix(name, "Profile ")
+	}) {
+		visits, err := c.chrome(ctx, q, filepath.Join(chrome.path, name, "History"))
+		p.add(err)
+		arts = append(arts, visits...)
+	}
+	return arts, p.err()
 }
 
-func (c *BrowserHistoryCollector) collectSafariHistory(dbPath string, hostname string) []models.Artifact {
-	var artifacts []models.Artifact
-
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		return artifacts
-	}
-
-	// Copy database to avoid lock issues
-	tmpDB := filepath.Join(os.TempDir(), "safari_history_copy.db")
-	defer os.Remove(tmpDB)
-
-	input, err := os.ReadFile(dbPath)
-	if err != nil {
-		return artifacts
-	}
-
-	if err := os.WriteFile(tmpDB, input, 0600); err != nil {
-		return artifacts
-	}
-
-	db, err := sql.Open("sqlite3", tmpDB)
-	if err != nil {
-		return artifacts
-	}
-	defer db.Close()
-
-	rows, err := db.Query(`
-		SELECT url, title, visit_time, visit_count
-		FROM history_visits
-		JOIN history_items ON history_visits.history_item = history_items.id
-		ORDER BY visit_time DESC
-	`)
-	if err != nil {
-		return artifacts
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var url, title string
-		var visitTime float64
-		var visitCount int
-
-		if err := rows.Scan(&url, &title, &visitTime, &visitCount); err != nil {
-			continue
-		}
-
-		// Safari stores time as Mac absolute time (seconds since 2001-01-01)
-		macEpoch := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
-		visitDateTime := macEpoch.Add(time.Duration(visitTime) * time.Second)
-
-		artifact := models.Artifact{
-			Timestamp:    time.Now(),
-			CollectorID:  c.ID(),
-			ArtifactType: "safari_history",
-			Hostname:     hostname,
-			Data: map[string]interface{}{
-				"url":         url,
-				"title":       title,
-				"visit_time":  visitDateTime.Format(time.RFC3339),
-				"visit_count": visitCount,
-			},
-			Metadata: models.ArtifactMetadata{
-				Success:      true,
-				RequiresRoot: false,
-				SourcePath:   dbPath,
-				CollectedAt:  time.Now().Format(time.RFC3339),
-			},
-		}
-
-		artifacts = append(artifacts, artifact)
-	}
-
-	return artifacts
+func (c *BrowserHistoryCollector) safari(ctx context.Context, q *quota, path string) ([]models.Artifact, error) {
+	return queryRows(ctx, q, database{path, []string{"history_visits", "history_items"}, []string{`
+		SELECT i.url, v.title, CAST(v.visit_time AS REAL), i.visit_count
+		FROM history_visits v LEFT JOIN history_items i ON v.history_item = i.id
+		ORDER BY v.visit_time DESC`},
+		func(rows *sql.Rows) (models.Artifact, error) {
+			var url, title sql.NullString
+			var visit sql.NullFloat64
+			var count sql.NullInt64
+			if err := rows.Scan(&url, &title, &visit, &count); err != nil {
+				return models.Artifact{}, err
+			}
+			data := map[string]interface{}{"url": url.String, "title": title.String, "visit_count": count.Int64}
+			a := artifact(c, "safari_history", path, nil, data)
+			if visit.Valid {
+				t := macTime(visit.Float64)
+				a.EventTime = &t
+				data["visit_time"] = utc(t)
+			}
+			return a, nil
+		}})
 }
 
-func (c *BrowserHistoryCollector) collectChromeHistory(dbPath string, hostname string) []models.Artifact {
-	var artifacts []models.Artifact
-
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		return artifacts
-	}
-
-	// Copy database to avoid lock issues
-	tmpDB := filepath.Join(os.TempDir(), "chrome_history_copy.db")
-	defer os.Remove(tmpDB)
-
-	input, err := os.ReadFile(dbPath)
-	if err != nil {
-		return artifacts
-	}
-
-	if err := os.WriteFile(tmpDB, input, 0600); err != nil {
-		return artifacts
-	}
-
-	db, err := sql.Open("sqlite3", tmpDB)
-	if err != nil {
-		return artifacts
-	}
-	defer db.Close()
-
-	rows, err := db.Query(`
-		SELECT url, title, visit_count, last_visit_time
-		FROM urls
-		ORDER BY last_visit_time DESC
-	`)
-	if err != nil {
-		return artifacts
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var url, title string
-		var visitCount int
-		var lastVisitTime int64
-
-		if err := rows.Scan(&url, &title, &visitCount, &lastVisitTime); err != nil {
-			continue
-		}
-
-		// Chrome stores time as microseconds since 1601-01-01
-		// Convert via Unix epoch to avoid int64 overflow in time.Duration
-		const chromeToUnixDelta int64 = 11644473600 // seconds between 1601-01-01 and 1970-01-01
-		unixSec := lastVisitTime/1000000 - chromeToUnixDelta
-		visitDateTime := time.Unix(unixSec, (lastVisitTime%1000000)*1000)
-
-		artifact := models.Artifact{
-			Timestamp:    time.Now(),
-			CollectorID:  c.ID(),
-			ArtifactType: "chrome_history",
-			Hostname:     hostname,
-			Data: map[string]interface{}{
-				"url":              url,
-				"title":            title,
-				"visit_count":      visitCount,
-				"last_visit_time":  visitDateTime.Format(time.RFC3339),
-			},
-			Metadata: models.ArtifactMetadata{
-				Success:      true,
-				RequiresRoot: false,
-				SourcePath:   dbPath,
-				CollectedAt:  time.Now().Format(time.RFC3339),
-			},
-		}
-
-		artifacts = append(artifacts, artifact)
-	}
-
-	return artifacts
+func (c *BrowserHistoryCollector) chrome(ctx context.Context, q *quota, path string) ([]models.Artifact, error) {
+	profile := filepath.Base(filepath.Dir(path))
+	return queryRows(ctx, q, database{path, []string{"urls"}, []string{`
+		SELECT url, title, visit_count, CAST(last_visit_time AS INTEGER) FROM urls ORDER BY last_visit_time DESC`},
+		func(rows *sql.Rows) (models.Artifact, error) {
+			var url, title sql.NullString
+			var count, last sql.NullInt64
+			if err := rows.Scan(&url, &title, &count, &last); err != nil {
+				return models.Artifact{}, err
+			}
+			data := map[string]interface{}{
+				"url": url.String, "title": title.String, "visit_count": count.Int64, "profile": profile,
+			}
+			a := artifact(c, "chrome_history", path, nil, data)
+			if last.Int64 > 0 {
+				// microseconds since 1601-01-01 UTC
+				t := time.Unix(last.Int64/1e6-11644473600, last.Int64%1e6*1000).UTC()
+				a.EventTime = &t
+				data["last_visit_time"] = utc(t)
+			}
+			return a, nil
+		}})
 }

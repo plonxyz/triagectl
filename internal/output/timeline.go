@@ -2,152 +2,79 @@ package output
 
 import (
 	"encoding/csv"
-	"encoding/json"
-	"fmt"
-	"os"
+	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/plonxyz/triagectl/internal/models"
 )
 
-// TimelineEntry represents a single event in Timesketch-conformant format.
-// The four mandatory Timesketch fields are message, datetime, timestamp, and timestamp_desc.
-type TimelineEntry struct {
-	Message       string                 `json:"message"`
-	Datetime      string                 `json:"datetime"`
-	Timestamp     int64                  `json:"timestamp"`
-	TimestampDesc string                 `json:"timestamp_desc"`
-	CollectorID   string                 `json:"collector_id"`
-	ArtifactType  string                 `json:"artifact_type"`
-	Hostname      string                 `json:"hostname"`
-	RiskScore     int                    `json:"risk_score,omitempty"`
-	Data          map[string]interface{} `json:"data"`
-}
-
-// GenerateTimeline creates a timeline.csv from collected artifacts in Timesketch CSV format.
-func GenerateTimeline(artifacts []models.Artifact, outputPath string, summarize func(models.Artifact) string) error {
-	var entries []TimelineEntry
-
+// WriteTimeline writes the artifacts in the CSV format of Timesketch.
+// Its mandatory fields are message, datetime, timestamp and
+// timestamp_desc.
+func WriteTimeline(out io.Writer, artifacts []models.Artifact, summarize func(models.Artifact) string) error {
+	type entry struct {
+		when time.Time
+		desc string
+		art  models.Artifact
+	}
+	entries := make([]entry, 0, len(artifacts))
 	for _, a := range artifacts {
-		et := resolveEventTime(a)
+		if a.EventTime != nil {
+			entries = append(entries, entry{a.EventTime.UTC(), timestampDesc(a.ArtifactType), a})
+		} else {
+			// Timesketch needs a time. The description says that it is
+			// not the time of the event.
+			entries = append(entries, entry{a.Timestamp.UTC(), "Collection Time", a})
+		}
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].when.Before(entries[j].when) })
+
+	w := csv.NewWriter(out)
+	w.Write([]string{"message", "datetime", "timestamp", "timestamp_desc", "collector_id", "artifact_type", "hostname", "risk_score", "data"})
+	for _, e := range entries {
 		msg := ""
 		if summarize != nil {
-			msg = summarize(a)
+			msg = summarize(e.art)
 		}
-
-		entries = append(entries, TimelineEntry{
-			Message:       msg,
-			Datetime:      et.UTC().Format(time.RFC3339),
-			Timestamp:     et.UnixMicro(),
-			TimestampDesc: timestampDesc(a.ArtifactType),
-			CollectorID:   a.CollectorID,
-			ArtifactType:  a.ArtifactType,
-			Hostname:      a.Hostname,
-			RiskScore:     a.RiskScore,
-			Data:          a.Data,
+		w.Write([]string{
+			msg, e.when.Format("2006-01-02T15:04:05.000000-07:00"), strconv.FormatInt(e.when.UnixMicro(), 10), e.desc,
+			e.art.CollectorID, e.art.ArtifactType, e.art.Hostname, strconv.Itoa(e.art.RiskScore), dataJSON(e.art.Data),
 		})
 	}
-
-	// Sort chronologically by timestamp (microsecond epoch)
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Timestamp < entries[j].Timestamp
-	})
-
-	file, err := os.Create(outputPath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	w := csv.NewWriter(file)
-	defer w.Flush()
-
-	// Write header row — Timesketch mandatory fields first
-	header := []string{"message", "datetime", "timestamp", "timestamp_desc", "collector_id", "artifact_type", "hostname", "risk_score", "data"}
-	if err := w.Write(header); err != nil {
-		return err
-	}
-
-	for _, e := range entries {
-		dataJSON, _ := json.Marshal(e.Data)
-		row := []string{
-			e.Message,
-			e.Datetime,
-			fmt.Sprintf("%d", e.Timestamp),
-			e.TimestampDesc,
-			e.CollectorID,
-			e.ArtifactType,
-			e.Hostname,
-			fmt.Sprintf("%d", e.RiskScore),
-			string(dataJSON),
-		}
-		if err := w.Write(row); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	w.Flush()
+	return w.Error() // the first error of all writes
 }
 
-// timestampDesc maps artifact types to Timesketch timestamp descriptions.
-func timestampDesc(artifactType string) string {
-	at := strings.ToLower(artifactType)
-	switch {
-	case at == "safari_history" || at == "chrome_history":
+// timestampDesc says what the event time of an artifact type means.
+func timestampDesc(typ string) string {
+	switch typ {
+	case "safari_history", "chrome_history":
 		return "Browser Visit"
-	case strings.HasSuffix(at, "launch_agent") || strings.HasSuffix(at, "launch_daemon"):
+	case "user_launch_agent", "system_launch_agent", "system_launch_daemon":
 		return "Persistence Modified"
-	case at == "running_process":
-		return "Process Running"
-	case at == "network_connection" || at == "open_network_file":
-		return "Network Connection"
-	case at == "recent_file":
-		return "File Accessed"
-	case at == "bash_history" || at == "zsh_history":
+	case "running_process":
+		return "Process Started"
+	case "bash_history", "zsh_history":
 		return "Command Executed"
-	case at == "quarantine_event":
+	case "quarantine_event":
 		return "File Downloaded"
-	case strings.HasPrefix(at, "unified_log_"):
-		return "Log Entry"
-	case at == "user_crash_report" || at == "system_crash_report":
+	case "app_usage":
+		return "Application Used"
+	case "tcc_permission":
+		return "Permission Changed"
+	case "user_crash_report", "system_crash_report":
 		return "Crash Report"
-	case at == "install_log":
-		return "Software Installed"
-	case strings.HasSuffix(at, "_status"):
-		return "Security Status Collected"
-	default:
-		return "Event Logged"
+	case "fs_event":
+		return "File System Event"
+	case "recent_file", "install_log", "system_application", "user_application", "library_extension",
+		"xprotect_version", "ssh_private_key", "ssh_public_key", "ssh_config", "login_item_backgrounditems":
+		return "File Modified"
 	}
-}
-
-// resolveEventTime determines the best event time for an artifact
-func resolveEventTime(a models.Artifact) time.Time {
-	// Priority 1: explicit EventTime
-	if a.EventTime != nil {
-		return *a.EventTime
+	if strings.HasPrefix(typ, "unified_log_") {
+		return "Log Entry"
 	}
-
-	// Priority 2: known time fields in Data
-	timeFields := []string{"visit_time", "last_visit_time", "mod_time", "timestamp", "event_time", "last_modified", "modified", "created"}
-	for _, field := range timeFields {
-		if v, ok := a.Data[field]; ok {
-			if s, ok := v.(string); ok {
-				for _, layout := range []string{
-					time.RFC3339,
-					"2006-01-02T15:04:05.000Z",
-					"2006-01-02 15:04:05",
-					time.RFC3339Nano,
-				} {
-					if t, err := time.Parse(layout, s); err == nil {
-						return t
-					}
-				}
-			}
-		}
-	}
-
-	// Priority 3: collection timestamp
-	return a.Timestamp
+	return "Event Logged"
 }

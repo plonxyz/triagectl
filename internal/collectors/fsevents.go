@@ -4,83 +4,79 @@ import (
 	"bufio"
 	"context"
 	"os"
-	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/plonxyz/triagectl/internal/models"
+	"github.com/plonxyz/triagectl/internal/syscmd"
 )
 
 type FSEventsCollector struct{}
 
-func (c *FSEventsCollector) ID() string          { return "fsevents" }
-func (c *FSEventsCollector) Name() string        { return "FSEvents File System Changes" }
-func (c *FSEventsCollector) Description() string { return "Collects recent file system events using fs_usage" }
-func (c *FSEventsCollector) RequiresRoot() bool  { return true }
+func (c *FSEventsCollector) ID() string   { return "fsevents" }
+func (c *FSEventsCollector) Name() string { return "FSEvents File System Changes" }
+func (c *FSEventsCollector) Description() string {
+	return "Collects recent file system events using fs_usage"
+}
+func (c *FSEventsCollector) RequiresRoot() bool { return true }
 
 func (c *FSEventsCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-	var artifacts []models.Artifact
-
-	// Run fs_usage for 5 seconds to capture recent filesystem activity.
-	// fs_usage is a streaming tool that never exits on its own, so we use
-	// Start + manual pipe reading instead of Output() to avoid hanging.
-	timeout := 5 * time.Second
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	if os.Geteuid() != 0 {
+		return nil, models.Notice("file system activity (fs_usage) is missing: it needs root, run triagectl with sudo")
+	}
+	// fs_usage never ends by itself.
+	const duration, maxEvents = 5 * time.Second, 200
+	toolCtx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
-
-	cmd := exec.CommandContext(cmdCtx, "fs_usage", "-w", "-f", "filesystem")
-	// Force pipe closure shortly after the process is killed, preventing
-	// hangs from inherited file descriptors.
-	cmd.WaitDelay = 2 * time.Second
-
-	stdout, err := cmd.StdoutPipe()
+	cmd, err := syscmd.Command(toolCtx, "fs_usage", "-w", "-f", "filesys")
 	if err != nil {
-		return artifacts, nil
+		return nil, err
 	}
-
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
-		return artifacts, nil
+		return nil, err
 	}
-
-	scanner := bufio.NewScanner(stdout)
-	maxEvents := 200
-	count := 0
-
-	for scanner.Scan() && count < maxEvents {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "TIMESTAMP") {
-			continue
+	var arts []models.Artifact
+	scanner := bufio.NewScanner(out)
+	for len(arts) < maxEvents && scanner.Scan() {
+		if data, event, ok := parseFSUsage(scanner.Text(), time.Now()); ok {
+			arts = append(arts, artifact(c, "fs_event", "", &event, data))
 		}
-
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
-			continue
-		}
-
-		artifact := models.Artifact{
-			Timestamp:    time.Now(),
-			CollectorID:  c.ID(),
-			ArtifactType: "fs_event",
-			Hostname:     hostname,
-			Data: map[string]interface{}{
-				"raw_event": line,
-				"operation": fields[0],
-			},
-			Metadata: models.ArtifactMetadata{
-				Success:      true,
-				RequiresRoot: true,
-				CollectedAt:  time.Now().Format(time.RFC3339),
-			},
-		}
-
-		artifacts = append(artifacts, artifact)
-		count++
 	}
+	early := toolCtx.Err() == nil && len(arts) < maxEvents
+	cancel()
+	err = cmd.Wait()
+	if !early {
+		err = nil // stopped by us
+	}
+	return arts, err
+}
 
-	// Wait for process cleanup; ignore the error since the context
-	// cancellation killing fs_usage is expected behavior.
-	cmd.Wait()
+var fsProcess = regexp.MustCompile(`^.*\s\d+\.\d{6}(?:\s+W)?\s+(.+)$`)
 
-	return artifacts, nil
+// parseFSUsage reads "15:04:05.123456 open F=5 ... /path 0.000012 W cat.1234".
+// The time has no date, so it is taken from now. Both are in UTC.
+func parseFSUsage(line string, now time.Time) (map[string]interface{}, time.Time, bool) {
+	f := strings.Fields(line)
+	if len(f) < 3 {
+		return nil, time.Time{}, false
+	}
+	clock, err := time.Parse("15:04:05.999999", f[0])
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+	now = now.UTC()
+	event := time.Date(now.Year(), now.Month(), now.Day(), clock.Hour(), clock.Minute(), clock.Second(), clock.Nanosecond(), time.UTC)
+	if event.Sub(now) > time.Hour {
+		event = event.AddDate(0, 0, -1) // just before midnight
+	}
+	data := map[string]interface{}{"raw_event": strings.TrimSpace(line), "operation": f[1]}
+	if m := fsProcess.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+		data["process"] = m[1] // can contain spaces
+	}
+	return data, event, true
 }

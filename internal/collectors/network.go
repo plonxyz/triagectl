@@ -2,56 +2,44 @@ package collectors
 
 import (
 	"context"
-	"os"
-	"time"
+	"syscall"
 
-	"github.com/shirou/gopsutil/v3/net"
 	"github.com/plonxyz/triagectl/internal/models"
 )
 
 type NetworkConnectionsCollector struct{}
 
-func (c *NetworkConnectionsCollector) ID() string          { return "network_connections" }
-func (c *NetworkConnectionsCollector) Name() string        { return "Network Connections" }
-func (c *NetworkConnectionsCollector) Description() string { return "Collects active network connections" }
-func (c *NetworkConnectionsCollector) RequiresRoot() bool  { return false }
+func (c *NetworkConnectionsCollector) ID() string   { return "network_connections" }
+func (c *NetworkConnectionsCollector) Name() string { return "Network Connections" }
+func (c *NetworkConnectionsCollector) Description() string {
+	return "Collects active network connections"
+}
+func (c *NetworkConnectionsCollector) RequiresRoot() bool { return false }
 
 func (c *NetworkConnectionsCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-
-	connections, err := net.Connections("all")
-	if err != nil {
-		return nil, err
+	conns, err := listConnections(ctx)
+	var arts []models.Artifact
+	for _, n := range conns {
+		arts = append(arts, artifact(c, "network_connection", "", nil, connectionData(n)))
 	}
+	return arts, err
+}
 
-	var artifacts []models.Artifact
-
-	for _, conn := range connections {
-		artifact := models.Artifact{
-			Timestamp:    time.Now(),
-			CollectorID:  c.ID(),
-			ArtifactType: "network_connection",
-			Hostname:     hostname,
-			Data: map[string]interface{}{
-				"fd":          conn.Fd,
-				"family":      conn.Family,
-				"type":        conn.Type,
-				"local_addr":  conn.Laddr.IP,
-				"local_port":  conn.Laddr.Port,
-				"remote_addr": conn.Raddr.IP,
-				"remote_port": conn.Raddr.Port,
-				"status":      conn.Status,
-				"pid":         conn.Pid,
-			},
-			Metadata: models.ArtifactMetadata{
-				Success:      true,
-				RequiresRoot: false,
-				CollectedAt:  time.Now().Format(time.RFC3339),
-			},
-		}
-
-		artifacts = append(artifacts, artifact)
+func connectionData(n connection) map[string]interface{} {
+	data := map[string]interface{}{
+		"fd": n.FD, "family": syscall.AF_INET, "protocol": n.Proto,
+		"local_addr": n.LocalAddr, "local_port": n.LocalPort,
+		"remote_addr": n.RemoteAddr, "remote_port": n.RemotePort,
+		"status": n.State, "pid": n.PID, "process": n.Command,
 	}
-
-	return artifacts, nil
+	if n.Family == "IPv6" {
+		data["family"] = syscall.AF_INET6
+	}
+	switch n.Proto {
+	case "TCP":
+		data["type"] = syscall.SOCK_STREAM
+	case "UDP":
+		data["type"] = syscall.SOCK_DGRAM
+	}
+	return data
 }

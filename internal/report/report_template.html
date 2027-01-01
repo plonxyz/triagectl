@@ -89,6 +89,7 @@ tr.expandable td:first-child::before{content:"\25B6";display:inline-block;margin
 tr.expandable.open td:first-child::before{transform:rotate(90deg)}
 tr.detail-row{display:none;background:var(--surface2)}
 tr.detail-row.open{display:table-row}
+tr.detail-row.page-hidden,tr.detail-row.hidden-search{display:none}
 tr.detail-row td{padding:10px 14px}
 tr.detail-row pre{background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:10px;overflow-x:auto;font-size:0.8em;max-height:280px;overflow-y:auto;margin-top:6px}
 
@@ -178,7 +179,9 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 <section id="case-overview">
 <div class="header-card">
 <h1>{{.Hostname}}</h1>
-<div class="sub">Generated {{.GeneratedAt}} &middot; Collection duration: {{.Duration}}</div>
+<div class="sub">Generated {{.GeneratedAt}} &middot; Collection duration: {{.Duration}} &middot; All times in UTC</div>
+{{if .Incomplete}}<div class="section-note" style="color:var(--orange)"><a href="#stats" style="color:inherit">{{.Incomplete}} collector{{if gt .Incomplete 1}}s{{end}} incomplete: some evidence is missing. See Collector Statistics.</a></div>{{end}}
+{{if .Limits}}<div class="section-note">This report does not show everything; the database does. {{range $i, $l := .Limits}}{{if $i}}; {{end}}{{$l}}{{end}}.</div>{{end}}
 
 <div class="info-grid">
 <div class="info-item"><span class="lbl">Hostname</span><span class="val">{{.Hostname}}</span></div>
@@ -242,7 +245,7 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 {{range .SecurityPosture}}
 <div class="posture-card">
 <span>{{.Name}}</span>
-{{if .Enabled}}<span class="badge badge-ok">Enabled</span>{{else}}<span class="badge badge-warn">Disabled / Unknown</span>{{end}}
+<span class="badge {{if eq .State "enabled"}}badge-ok{{else}}badge-warn{{end}}">{{.State}}</span>
 </div>
 {{end}}
 </div>
@@ -260,7 +263,7 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 <thead><tr>
 <th data-sort="service">Service</th>
 <th data-sort="client">Client</th>
-<th data-sort="auth">Auth Value</th>
+<th data-sort="auth">Decision</th>
 <th data-sort="db">Database</th>
 </tr></thead>
 <tbody>
@@ -268,7 +271,7 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 <tr>
 <td>{{.Service}}</td>
 <td class="truncate mono">{{.Client}}</td>
-<td>{{.AuthValue}}</td>
+<td>{{.Decision}}</td>
 <td>{{.DBType}}</td>
 </tr>
 {{end}}
@@ -319,6 +322,7 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 <th data-sort="uid" data-sort-type="number">UID</th>
 <th data-sort="home">Home Directory</th>
 <th data-sort="shell">Shell</th>
+<th data-sort="note">Note</th>
 </tr></thead>
 <tbody>
 {{range .UserAccounts}}
@@ -328,6 +332,7 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 <td>{{.UID}}</td>
 <td class="truncate mono">{{.Home}}</td>
 <td class="mono">{{.Shell}}</td>
+<td>{{.Note}}</td>
 </tr>
 {{end}}
 </tbody>
@@ -618,7 +623,7 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 <section id="timeline">
 <div class="section-header" onclick="toggleSection(this)"><span class="toggle">&#9660;</span><h2>Timeline</h2></div>
 <div class="section-body">
-<div class="section-note">All artifacts sorted chronologically. Use search to narrow down.</div>
+<div class="section-note">Everything with a known time, sorted chronologically. Use search to narrow down.</div>
 {{if .AllTimeline}}
 <div id="timeline-list">
 {{range .AllTimeline}}
@@ -644,6 +649,7 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 <th data-sort="count" data-sort-type="number">Artifacts</th>
 <th data-sort="dur">Duration</th>
 <th>Status</th>
+<th>What is missing</th>
 </tr></thead>
 <tbody>
 {{range .CollectorStats}}
@@ -651,7 +657,8 @@ tr.detail-row.open{display:table-row}body{background:#fff;color:#000}
 <td>{{.ID}}</td>
 <td data-sort-value="{{.Count}}">{{.Count}}</td>
 <td>{{.Duration}}</td>
-<td>{{if .Success}}<span class="badge badge-ok">OK</span>{{else}}<span class="badge badge-warn">Failed</span>{{end}}</td>
+<td><span class="badge {{if eq .Status "ok"}}badge-ok{{else}}badge-warn{{end}}">{{.Status}}</span></td>
+<td style="white-space:pre-wrap">{{.Message}}</td>
 </tr>
 {{end}}
 </tbody>
@@ -670,8 +677,9 @@ function toggleSection(h){h.classList.toggle('collapsed')}
 var si=document.getElementById('search');
 si.addEventListener('input',function(){var t=this.value.toLowerCase();
 document.querySelectorAll('.filterable tbody tr:not(.detail-row)').forEach(function(r){
-var m=!t||r.textContent.toLowerCase().indexOf(t)!==-1;
-if(m)r.classList.remove('hidden-search');else r.classList.add('hidden-search')});
+var d=r.nextElementSibling;if(!d||!d.classList.contains('detail-row'))d=null;
+var m=!t||(r.textContent+(d?d.textContent:'')).toLowerCase().indexOf(t)!==-1;
+r.classList.toggle('hidden-search',!m);if(d)d.classList.toggle('hidden-search',!m)});
 document.querySelectorAll('.tl-row').forEach(function(r){
 var m=!t||r.textContent.toLowerCase().indexOf(t)!==-1;
 if(m)r.classList.remove('hidden-search');else r.classList.add('hidden-search')})});
@@ -759,7 +767,7 @@ rows.forEach(function(r,i){
 var show=i>=st.page*st.size&&i<(st.page+1)*st.size;
 r.style.display=show?'':'none';
 var d=r.nextElementSibling;
-if(d&&d.classList.contains('detail-row'))d.style.display=show&&d.classList.contains('open')?'table-row':'none';
+if(d&&d.classList.contains('detail-row'))d.classList.toggle('page-hidden',!show);
 });
 var start=total?st.page*st.size+1:0,end=Math.min((st.page+1)*st.size,total);
 var h='<span class="pager-info">'+start+'-'+end+' of '+total+'</span>';

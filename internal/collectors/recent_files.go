@@ -2,111 +2,116 @@ package collectors
 
 import (
 	"context"
-	"os"
+	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sort"
-	"time"
 
+	"github.com/plonxyz/triagectl/internal/evidence"
 	"github.com/plonxyz/triagectl/internal/models"
 )
 
+const maxRecentFiles = 500 // per directory
+
 type RecentFilesCollector struct{}
 
-func (c *RecentFilesCollector) ID() string          { return "recent_files" }
-func (c *RecentFilesCollector) Name() string        { return "Recent Files" }
-func (c *RecentFilesCollector) Description() string { return "Collects recently accessed files from user directories" }
-func (c *RecentFilesCollector) RequiresRoot() bool  { return false }
+func (c *RecentFilesCollector) ID() string   { return "recent_files" }
+func (c *RecentFilesCollector) Name() string { return "Recent Files" }
+func (c *RecentFilesCollector) Description() string {
+	return "Collects recently modified files from user directories"
+}
+func (c *RecentFilesCollector) RequiresRoot() bool { return false }
 
 func (c *RecentFilesCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-	homeDir, err := os.UserHomeDir()
+	home, err := userHome()
 	if err != nil {
 		return nil, err
 	}
-
-	var artifacts []models.Artifact
-
-	dirs := []struct {
-		path     string
-		fileType string
-	}{
-		{filepath.Join(homeDir, "Downloads"), "download"},
-		{filepath.Join(homeDir, "Desktop"), "desktop"},
-		{filepath.Join(homeDir, "Documents"), "document"},
-	}
-
-	for _, dir := range dirs {
-		if ctx.Err() != nil {
-			break
+	var arts []models.Artifact
+	var p problems
+	for _, dir := range []struct{ name, kind string }{
+		{"Downloads", "download"}, {"Desktop", "desktop"}, {"Documents", "document"},
+	} {
+		// A link at this place is unusual, and a walk would stop at it.
+		path := filepath.Join(home, dir.name)
+		top, err := evidence.OpenDir(path)
+		if err != nil {
+			p.add(err)
+			continue
 		}
-		dirArtifacts := c.collectRecentFiles(ctx, dir.path, dir.fileType, hostname, 500)
-		artifacts = append(artifacts, dirArtifacts...)
+		root, err := top.Root()
+		top.Close()
+		if err != nil {
+			p.add(err)
+			continue
+		}
+		files, seen, err := newestFiles(ctx, root.FS(), maxRecentFiles)
+		root.Close()
+		if err != nil {
+			p.add(fmt.Errorf("%s: %w", path, err))
+		} else if seen > len(files) {
+			p.add(models.Notice(fmt.Sprintf("%s: %d files, only the %d newest were kept", path, seen, len(files))))
+		}
+		for _, f := range files {
+			data := map[string]interface{}{"name": f.info.Name(), "size": f.info.Size(), "file_type": dir.kind}
+			if top.LinkTarget != "" {
+				data["directory_link_target"] = top.LinkTarget
+			}
+			arts = append(arts, fileArtifact(c, "recent_file", filepath.Join(path, f.path), f.info, data))
+		}
 	}
-
-	return artifacts, nil
+	return arts, p.err()
 }
 
 type fileEntry struct {
-	path    string
-	info    os.FileInfo
+	path string
+	info fs.FileInfo
 }
 
-func (c *RecentFilesCollector) collectRecentFiles(ctx context.Context, dirPath, fileType, hostname string, limit int) []models.Artifact {
-	var artifacts []models.Artifact
-	var files []fileEntry
-
-	// Cap the number of files we consider to avoid slow sorting on huge trees.
-	const maxScan = 10000
-
-	_ = filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
+// newestFiles looks at every file and returns the newest ones and the
+// number of all. If it has to stop early, it returns what it has
+// together with an error.
+func newestFiles(ctx context.Context, dir fs.FS, limit int) (files []fileEntry, seen int, err error) {
+	keepNewest := func() {
+		sort.Slice(files, func(i, j int) bool { return files[i].info.ModTime().After(files[j].info.ModTime()) })
+		if len(files) > limit {
+			files = files[:limit]
+		}
+	}
+	var firstErr error
+	unreadable := 0
+	err = fs.WalkDir(dir, ".", func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
-			return filepath.SkipAll
+			return ctx.Err()
 		}
 		if err != nil {
+			if path == "." {
+				return err
+			}
+			if unreadable++; firstErr == nil {
+				firstErr = err
+			}
 			return nil
 		}
-		if len(files) >= maxScan {
-			return filepath.SkipAll
+		if !d.Type().IsRegular() {
+			return nil
 		}
-		if !info.IsDir() && info.Mode().IsRegular() {
-			files = append(files, fileEntry{path: path, info: info})
+		info, err := d.Info()
+		if err != nil {
+			return nil // deleted in the meantime
+		}
+		seen++
+		if files = append(files, fileEntry{path, info}); len(files) >= 20*limit {
+			keepNewest()
 		}
 		return nil
 	})
-
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].info.ModTime().After(files[j].info.ModTime())
-	})
-
-	count := 0
-	for _, f := range files {
-		if count >= limit {
-			break
-		}
-
-		artifact := models.Artifact{
-			Timestamp:    time.Now(),
-			CollectorID:  c.ID(),
-			ArtifactType: "recent_file",
-			Hostname:     hostname,
-			Data: map[string]interface{}{
-				"path":      f.path,
-				"name":      f.info.Name(),
-				"size":      f.info.Size(),
-				"mod_time":  f.info.ModTime().Format(time.RFC3339),
-				"file_type": fileType,
-			},
-			Metadata: models.ArtifactMetadata{
-				Success:      true,
-				RequiresRoot: false,
-				SourcePath:   f.path,
-				CollectedAt:  time.Now().Format(time.RFC3339),
-			},
-		}
-
-		artifacts = append(artifacts, artifact)
-		count++
+	keepNewest()
+	switch {
+	case ctx.Err() != nil:
+		err = fmt.Errorf("stopped after %d files, newer ones may be missing: %w", seen, ctx.Err())
+	case err == nil && unreadable > 0:
+		err = fmt.Errorf("%d folders could not be read, the first: %w", unreadable, firstErr)
 	}
-
-	return artifacts
+	return files, seen, err
 }

@@ -2,75 +2,80 @@ package collectors
 
 import (
 	"context"
-	"os"
-	"os/exec"
+	"regexp"
 	"strings"
-	"time"
 
 	"github.com/plonxyz/triagectl/internal/models"
 )
 
 type FirewallCollector struct{}
 
-func (c *FirewallCollector) ID() string          { return "firewall" }
-func (c *FirewallCollector) Name() string        { return "Firewall Status" }
-func (c *FirewallCollector) Description() string { return "Collects macOS Application Firewall configuration" }
-func (c *FirewallCollector) RequiresRoot() bool  { return false }
+func (c *FirewallCollector) ID() string   { return "firewall" }
+func (c *FirewallCollector) Name() string { return "Firewall Status" }
+func (c *FirewallCollector) Description() string {
+	return "Collects macOS Application Firewall configuration"
+}
+func (c *FirewallCollector) RequiresRoot() bool { return false }
 
 func (c *FirewallCollector) Collect(ctx context.Context) ([]models.Artifact, error) {
-	hostname, _ := os.Hostname()
-	var artifacts []models.Artifact
-
-	fwPath := "/usr/libexec/ApplicationFirewall/socketfilterfw"
-
-	data := make(map[string]interface{})
-
-	// Global state
-	if out, err := exec.CommandContext(ctx, fwPath, "--getglobalstate").CombinedOutput(); err == nil {
-		status := strings.TrimSpace(string(out))
-		data["global_state"] = status
-		data["enabled"] = strings.Contains(strings.ToLower(status), "enabled")
+	const tool = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+	var p problems
+	data := firewallData(p.output(ctx, tool, "--getglobalstate"), p.output(ctx, tool, "--getstealthmode"), p.output(ctx, tool, "--getblockall"))
+	allowed, blocked := firewallApps(p.output(ctx, tool, "--listapps"))
+	data["allowed_apps"], data["allowed_app_count"] = allowed, len(allowed)
+	data["blocked_apps"], data["blocked_app_count"] = blocked, len(blocked)
+	if data["global_state"] == "" {
+		return nil, p.err()
 	}
+	return []models.Artifact{artifact(c, "firewall_status", "", nil, data)}, p.err()
+}
 
-	// Stealth mode
-	if out, err := exec.CommandContext(ctx, fwPath, "--getstealthmode").CombinedOutput(); err == nil {
-		status := strings.TrimSpace(string(out))
-		data["stealth_mode"] = status
-		data["stealth_enabled"] = strings.Contains(strings.ToLower(status), "enabled")
+// firewallData turns the answers into yes or no. An answer that is not
+// known leaves the value out instead of guessing.
+func firewallData(global, stealth, block string) map[string]interface{} {
+	global, stealth, block = strings.TrimSpace(global), strings.TrimSpace(stealth), strings.TrimSpace(block)
+	data := map[string]interface{}{"global_state": global, "stealth_mode": stealth, "block_all": block}
+	blockAll := strings.Contains(global, "State = 2") // blocks everything that is not essential
+	switch {
+	case blockAll, strings.Contains(global, "State = 1"):
+		data["enabled"] = true
+	case strings.Contains(global, "State = 0"):
+		data["enabled"] = false
 	}
-
-	// Block all incoming
-	if out, err := exec.CommandContext(ctx, fwPath, "--getblockall").CombinedOutput(); err == nil {
-		data["block_all"] = strings.TrimSpace(string(out))
+	if on, ok := onOff(stealth); ok {
+		data["stealth_enabled"] = on
 	}
+	if on, ok := onOff(block); ok || blockAll {
+		data["block_all_enabled"] = on || blockAll
+	}
+	return data
+}
 
-	// Allowed apps
-	if out, err := exec.CommandContext(ctx, fwPath, "--listapps").CombinedOutput(); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		var apps []string
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line != "" {
-				apps = append(apps, line)
-			}
+var onOffWord = regexp.MustCompile(`(?i)\b(on|enabled|off|disabled)\b[.!]?$`)
+
+func onOff(s string) (on, ok bool) {
+	m := onOffWord.FindStringSubmatch(s)
+	if m == nil {
+		return false, false
+	}
+	w := strings.ToLower(m[1])
+	return w == "on" || w == "enabled", true
+}
+
+var firewallApp = regexp.MustCompile(`^\d+\s*:\s*(.+)$`)
+
+func firewallApps(out string) (allowed, blocked []string) {
+	app := ""
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch m := firewallApp.FindStringSubmatch(line); {
+		case m != nil:
+			app = m[1]
+		case app != "" && strings.Contains(line, "Allow incoming"):
+			allowed, app = append(allowed, app), ""
+		case app != "" && strings.Contains(line, "Block incoming"):
+			blocked, app = append(blocked, app), ""
 		}
-		data["allowed_apps"] = apps
-		data["allowed_app_count"] = len(apps)
 	}
-
-	if len(data) > 0 {
-		artifacts = append(artifacts, models.Artifact{
-			Timestamp:    time.Now(),
-			CollectorID:  c.ID(),
-			ArtifactType: "firewall_status",
-			Hostname:     hostname,
-			Data:         data,
-			Metadata: models.ArtifactMetadata{
-				Success:     true,
-				CollectedAt: time.Now().Format(time.RFC3339),
-			},
-		})
-	}
-
-	return artifacts, nil
+	return allowed, blocked
 }

@@ -30,7 +30,7 @@ run-quick: build
 install:
 	go mod download
 
-# Test (placeholder for when tests are added)
+# Run the tests
 test:
 	go test ./...
 
@@ -47,6 +47,7 @@ help:
 	@echo "make run       - Build and run"
 	@echo "make run-full  - Build and run with --html --csv --timeline"
 	@echo "make run-quick - Build and run with small collector subset + HTML"
+	@echo "make test      - Run the tests"
 	@echo "make clean     - Clean artifacts"
 	@echo "make install   - Download dependencies"
 	@echo "make list      - List available collectors"

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,18 +18,28 @@ import (
 //go:embed report_template.html
 var templateFS embed.FS
 
+// The report shows at most this many rows per section. What is left out
+// is named in the report and is in the database.
+var (
+	maxActivityRows = 5000
+	maxNetworkRows  = 2000
+	maxLogRows      = 2000
+	maxTimelineRows = 10000
+)
+
 // CollectorStat holds per-collector statistics
 type CollectorStat struct {
 	ID       string
 	Count    int
 	Duration string
-	Success  bool
+	Status   string // ok, limited, incomplete or failed
+	Message  string
 }
 
 // SecurityPostureItem represents a security setting status
 type SecurityPostureItem struct {
-	Name    string
-	Enabled bool
+	Name  string
+	State string
 }
 
 // FindingRow represents a row in the findings table
@@ -90,13 +102,14 @@ type UserAccountRow struct {
 	UID      string
 	Home     string
 	Shell    string
+	Note     string // why the account is unusual
 }
 
 // TCCRow represents a TCC privacy permission entry
 type TCCRow struct {
 	Service  string
 	Client   string
-	AuthValue string
+	Decision string
 	DBType   string
 }
 
@@ -168,37 +181,20 @@ type ReportData struct {
 	Network         []NetworkRow
 	Logs            []LogRow
 	AllTimeline     []TimelineRow
-	Timeline        []TimelineRow
-	RemainingTimeline []TimelineRow
 	CollectorStats  []CollectorStat
+
+	// What the reader must know about gaps
+	Incomplete int
+	Limits     []string
 }
 
-// GenerateHTMLReport creates an HTML report from artifacts and results
-func GenerateHTMLReport(
-	outputPath string,
-	artifacts []models.Artifact,
-	results []models.CollectionResult,
-	duration time.Duration,
-) error {
-	tmplData, err := templateFS.ReadFile("report_template.html")
-	if err != nil {
-		return fmt.Errorf("reading template: %w", err)
-	}
-
-	tmpl, err := template.New("report").Parse(string(tmplData))
+// WriteHTML writes the HTML report.
+func WriteHTML(out io.Writer, artifacts []models.Artifact, results []models.CollectionResult, duration time.Duration) error {
+	tmpl, err := template.ParseFS(templateFS, "report_template.html")
 	if err != nil {
 		return fmt.Errorf("parsing template: %w", err)
 	}
-
-	data := buildReportData(artifacts, results, duration)
-
-	f, err := os.Create(outputPath)
-	if err != nil {
-		return fmt.Errorf("creating report file: %w", err)
-	}
-	defer f.Close()
-
-	return tmpl.Execute(f, data)
+	return tmpl.Execute(out, buildReportData(artifacts, results, duration))
 }
 
 func buildReportData(artifacts []models.Artifact, results []models.CollectionResult, duration time.Duration) ReportData {
@@ -250,7 +246,7 @@ func buildReportData(artifacts []models.Artifact, results []models.CollectionRes
 		Architecture:   architecture,
 		NumCPUs:        numCPUs,
 		Uptime:         uptime,
-		GeneratedAt:    time.Now().Format("2006-01-02 15:04:05 MST"),
+		GeneratedAt:    time.Now().UTC().Format("2006-01-02 15:04:05 MST"),
 		TotalArtifacts: len(artifacts),
 		CollectorsRun:  len(results),
 		Duration:       duration.Round(time.Millisecond).String(),
@@ -273,29 +269,37 @@ func buildReportData(artifacts []models.Artifact, results []models.CollectionRes
 	data.Processes = buildProcesses(artifacts)
 	data.InstalledApps = buildInstalledApps(artifacts)
 	data.Persistence = buildPersistence(artifacts)
-	data.BrowserHistory = buildActivityByTypes(artifacts, map[string]bool{
-		"safari_history": true, "chrome_history": true,
-	}, 5000)
-	data.ShellHistory = buildActivityByTypes(artifacts, map[string]bool{
-		"bash_history": true, "zsh_history": true,
-	}, 5000)
-	data.Downloads = buildActivityByTypes(artifacts, map[string]bool{
-		"quarantine_event": true, "recent_file": true,
-	}, 5000)
-	data.AppUsage = buildActivityByTypes(artifacts, map[string]bool{
-		"app_usage": true,
-	}, 5000)
-	data.Network = buildNetwork(artifacts)
-	data.Logs = buildLogs(artifacts)
+	data.BrowserHistory = data.activity(artifacts, "Browser history", "safari_history", "chrome_history")
+	data.ShellHistory = data.activity(artifacts, "Shell history", "bash_history", "zsh_history")
+	data.Downloads = data.activity(artifacts, "Downloads and files", "quarantine_event", "recent_file")
+	data.AppUsage = data.activity(artifacts, "App usage", "app_usage")
+	data.Network = limit(&data, "Network", buildNetwork(artifacts), maxNetworkRows)
+	data.Logs = limit(&data, "Logs", buildLogs(artifacts), maxLogRows)
 
-	// Timeline (cap at 10000 for HTML report; full data in SQLite)
-	data.AllTimeline = buildTimeline(artifacts)
-	if len(data.AllTimeline) > 10000 {
-		data.AllTimeline = data.AllTimeline[len(data.AllTimeline)-10000:]
+	// Without an own time an artifact does not belong in the timeline.
+	timeline := buildTimeline(artifacts)
+	if n := len(timeline); n > maxTimelineRows {
+		data.Limits = append(data.Limits, fmt.Sprintf("Timeline: the newest %d of %d events", maxTimelineRows, n))
+		timeline = timeline[n-maxTimelineRows:]
 	}
+	data.AllTimeline = timeline
 
 	data.CollectorStats = buildCollectorStats(results)
+	for _, c := range data.CollectorStats {
+		if c.Status == "incomplete" || c.Status == "failed" {
+			data.Incomplete++
+		}
+	}
 	return data
+}
+
+// limit cuts a section and says so in the report.
+func limit[T any](data *ReportData, name string, rows []T, max int) []T {
+	if len(rows) <= max {
+		return rows
+	}
+	data.Limits = append(data.Limits, fmt.Sprintf("%s: %d of %d rows", name, max, len(rows)))
+	return rows[:max]
 }
 
 func buildSecurityPosture(artifacts []models.Artifact) []SecurityPostureItem {
@@ -308,17 +312,9 @@ func buildSecurityPosture(artifacts []models.Artifact) []SecurityPostureItem {
 		"filevault_status":  "FileVault Disk Encryption",
 	}
 
-	found := make(map[string]bool)
 	for _, a := range artifacts {
 		if name, ok := posture[a.ArtifactType]; ok {
-			enabled := false
-			if v, ok := a.Data["enabled"]; ok {
-				if b, ok := v.(bool); ok {
-					enabled = b
-				}
-			}
-			items = append(items, SecurityPostureItem{Name: name, Enabled: enabled})
-			found[a.ArtifactType] = true
+			items = append(items, SecurityPostureItem{Name: name, State: securityState(a.Data)})
 		}
 	}
 
@@ -350,53 +346,28 @@ func buildFindings(artifacts []models.Artifact) []FindingRow {
 }
 
 func buildTimeline(artifacts []models.Artifact) []TimelineRow {
-	type entry struct {
-		t   time.Time
-		row TimelineRow
-	}
-	var entries []entry
-
+	var dated []models.Artifact
 	for _, a := range artifacts {
-		et := resolveEventTime(a)
-		entries = append(entries, entry{
-			t: et,
-			row: TimelineRow{
-				EventTime:    et.Format("2006-01-02 15:04:05"),
-				ArtifactType: a.ArtifactType,
-				CollectorID:  a.CollectorID,
-				Summary:      Summarize(a),
-			},
-		})
+		if a.EventTime != nil {
+			dated = append(dated, a)
+		}
 	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].t.Before(entries[j].t)
-	})
-
-	rows := make([]TimelineRow, len(entries))
-	for i, e := range entries {
-		rows[i] = e.row
+	sort.SliceStable(dated, func(i, j int) bool { return dated[i].EventTime.Before(*dated[j].EventTime) })
+	rows := make([]TimelineRow, len(dated))
+	for i, a := range dated {
+		rows[i] = TimelineRow{
+			EventTime: eventTime(a), ArtifactType: a.ArtifactType, CollectorID: a.CollectorID, Summary: Summarize(a),
+		}
 	}
 	return rows
 }
 
-func resolveEventTime(a models.Artifact) time.Time {
-	if a.EventTime != nil {
-		return *a.EventTime
+// eventTime is empty if nobody knows when it happened.
+func eventTime(a models.Artifact) string {
+	if a.EventTime == nil {
+		return ""
 	}
-	timeFields := []string{"visit_time", "last_visit_time", "mod_time", "timestamp", "event_time", "last_modified"}
-	for _, field := range timeFields {
-		if v, ok := a.Data[field]; ok {
-			if s, ok := v.(string); ok {
-				for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05.000Z", "2006-01-02 15:04:05"} {
-					if t, err := time.Parse(layout, s); err == nil {
-						return t
-					}
-				}
-			}
-		}
-	}
-	return a.Timestamp
+	return a.EventTime.UTC().Format("2006-01-02 15:04:05")
 }
 
 func buildPersistence(artifacts []models.Artifact) []PersistenceRow {
@@ -413,18 +384,10 @@ func buildPersistence(artifacts []models.Artifact) []PersistenceRow {
 		if !persistTypes[a.ArtifactType] {
 			continue
 		}
-		name := getStr(a.Data, "name")
-		if name == "" {
-			name = getStr(a.Data, "identifier")
-		}
-		path := getStr(a.Data, "path")
-		program := getStr(a.Data, "program")
-		if program == "" {
-			program = getStr(a.Data, "program_arguments")
-		}
-		if program == "" {
-			program = getStr(a.Data, "content")
-		}
+		// The keys with capitals come from sfltool.
+		name := firstString(a.Data, "name", "identifier", "Name", "Identifier", "raw_line", "file")
+		path := firstString(a.Data, "path", "URL")
+		program := firstString(a.Data, "program", "program_arguments", "content", "entry", "Executable Path")
 		rows = append(rows, PersistenceRow{
 			ArtifactType: a.ArtifactType,
 			Name:         name,
@@ -457,11 +420,7 @@ func buildNetwork(artifacts []models.Artifact) []NetworkRow {
 		})
 	}
 
-	// Limit to 200 for report readability
-	if len(rows) > 200 {
-		rows = rows[:200]
-	}
-
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].RiskScore > rows[j].RiskScore })
 	return rows
 }
 
@@ -492,60 +451,76 @@ func buildProcesses(artifacts []models.Artifact) []ProcessRow {
 	return rows
 }
 
-func buildActivityByTypes(artifacts []models.Artifact, types map[string]bool, limit int) []UserActivityRow {
-	// Group by type first so each type gets fair representation
-	byType := make(map[string][]UserActivityRow)
-	for _, a := range artifacts {
-		if !types[a.ArtifactType] {
-			continue
-		}
-		et := resolveEventTime(a)
-		byType[a.ArtifactType] = append(byType[a.ArtifactType], UserActivityRow{
-			ArtifactType: a.ArtifactType,
-			Summary:      Summarize(a),
-			EventTime:    et.Format("2006-01-02 15:04:05"),
-		})
-	}
-
-	// Cap per type, then merge and sort
-	perType := limit
-	if len(byType) > 0 {
-		perType = limit / len(byType)
-		if perType < 1 {
-			perType = 1
-		}
-	}
+// activity lists artifacts of the given types, the newest first. Each
+// type gets the same share, so that none pushes out the others.
+func (data *ReportData) activity(artifacts []models.Artifact, name string, types ...string) []UserActivityRow {
 	var rows []UserActivityRow
-	for _, typed := range byType {
-		sort.Slice(typed, func(i, j int) bool {
-			return typed[i].EventTime > typed[j].EventTime
-		})
-		if len(typed) > perType {
-			typed = typed[:perType]
+	total := 0
+	for _, typ := range types {
+		var typed []UserActivityRow
+		// A history file has its newest line at the end.
+		for i := len(artifacts) - 1; i >= 0; i-- {
+			if a := artifacts[i]; a.ArtifactType == typ {
+				typed = append(typed, UserActivityRow{ArtifactType: typ, Summary: Summarize(a), EventTime: eventTime(a)})
+			}
+		}
+		sortNewestFirst(typed)
+		total += len(typed)
+		if share := maxActivityRows / len(types); len(typed) > share {
+			typed = typed[:share]
 		}
 		rows = append(rows, typed...)
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		return rows[i].EventTime > rows[j].EventTime
-	})
+	sortNewestFirst(rows)
+	if len(rows) < total {
+		data.Limits = append(data.Limits, fmt.Sprintf("%s: %d of %d rows", name, len(rows), total))
+	}
 	return rows
 }
 
+func sortNewestFirst(rows []UserActivityRow) {
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].EventTime > rows[j].EventTime })
+}
+
+// buildUserAccounts puts unusual accounts first and the many service
+// accounts of macOS last.
 func buildUserAccounts(artifacts []models.Artifact) []UserAccountRow {
-	var rows []UserAccountRow
+	var unusual, rows, service []UserAccountRow
 	for _, a := range artifacts {
 		if a.ArtifactType != "user_account" {
 			continue
 		}
-		rows = append(rows, UserAccountRow{
+		row := UserAccountRow{
 			Username: getStr(a.Data, "username"),
 			RealName: getStr(a.Data, "real_name"),
 			UID:      getStr(a.Data, "uid"),
 			Home:     getStr(a.Data, "home_dir"),
 			Shell:    getStr(a.Data, "shell"),
-		})
+		}
+		if a.Data["service_account"] == true {
+			row.Note = "looks like a service account of macOS"
+			service = append(service, row)
+			continue
+		}
+		var notes []string
+		if row.Username != "root" {
+			if row.UID == "0" {
+				notes = append(notes, "has the rights of root")
+			}
+			if a.Data["hidden"] == true {
+				notes = append(notes, "hidden")
+			}
+			if a.Data["account_exists"] == false {
+				notes = append(notes, "home directory without an account")
+			}
+		}
+		if row.Note = strings.Join(notes, ", "); row.Note != "" {
+			unusual = append(unusual, row)
+		} else {
+			rows = append(rows, row)
+		}
 	}
-	return rows
+	return slices.Concat(unusual, rows, service)
 }
 
 func buildTCC(artifacts []models.Artifact) []TCCRow {
@@ -554,11 +529,15 @@ func buildTCC(artifacts []models.Artifact) []TCCRow {
 		if a.ArtifactType != "tcc_permission" {
 			continue
 		}
+		decision := getStr(a.Data, "decision")
+		if admin := getStr(a.Data, "admin_decision"); admin != "" {
+			decision += " (MDM: " + admin + ")"
+		}
 		rows = append(rows, TCCRow{
-			Service:   getStr(a.Data, "service"),
-			Client:    getStr(a.Data, "client"),
-			AuthValue: getStr(a.Data, "auth_value"),
-			DBType:    getStr(a.Data, "database_type"),
+			Service:  getStr(a.Data, "service"),
+			Client:   getStr(a.Data, "client"),
+			Decision: decision,
+			DBType:   getStr(a.Data, "database_type"),
 		})
 	}
 	return rows
@@ -621,16 +600,13 @@ func buildLogs(artifacts []models.Artifact) []LogRow {
 		if !logTypes[a.ArtifactType] {
 			continue
 		}
-		et := resolveEventTime(a)
 		rows = append(rows, LogRow{
 			ArtifactType: a.ArtifactType,
 			Summary:      Summarize(a),
-			Time:         et.Format("2006-01-02 15:04:05"),
+			Time:         eventTime(a),
 		})
 	}
-	if len(rows) > 500 {
-		rows = rows[:500]
-	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Time > rows[j].Time })
 	return rows
 }
 
@@ -658,12 +634,14 @@ func buildCollectorStats(results []models.CollectionResult) []CollectorStat {
 	var stats []CollectorStat
 
 	for _, r := range results {
-		stats = append(stats, CollectorStat{
-			ID:       r.CollectorID,
-			Count:    len(r.Artifacts),
-			Duration: r.Duration.Round(time.Millisecond).String(),
-			Success:  r.Error == nil,
-		})
+		stat := CollectorStat{
+			ID: r.CollectorID, Count: len(r.Artifacts),
+			Duration: r.Duration.Round(time.Millisecond).String(), Status: r.Status(),
+		}
+		if r.Error != nil {
+			stat.Message = r.Error.Error()
+		}
+		stats = append(stats, stat)
 	}
 
 	return stats
@@ -674,24 +652,4 @@ func getStr(d map[string]interface{}, key string) string {
 		return fmt.Sprintf("%v", v)
 	}
 	return ""
-}
-
-// FormatRawJSON returns a pretty-printed JSON representation of artifacts (limited)
-func FormatRawJSON(artifacts []models.Artifact) string {
-	// Limit to first 50 artifacts for display
-	limit := artifacts
-	if len(limit) > 50 {
-		limit = limit[:50]
-	}
-
-	data, err := json.MarshalIndent(limit, "", "  ")
-	if err != nil {
-		return "Error formatting JSON"
-	}
-
-	result := string(data)
-	// Escape HTML
-	result = strings.ReplaceAll(result, "<", "&lt;")
-	result = strings.ReplaceAll(result, ">", "&gt;")
-	return result
 }

@@ -4,40 +4,21 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/url"
 
 	_ "github.com/mattn/go-sqlite3"
+
 	"github.com/plonxyz/triagectl/internal/models"
 )
 
-// SQLiteWriter writes artifacts to a SQLite database
+// SQLiteWriter writes artifacts to a SQLite database.
 type SQLiteWriter struct {
 	db *sql.DB
 }
 
-// compile-time interface check
-var _ Writer = (*SQLiteWriter)(nil)
-
-// NewSQLiteWriter creates a new SQLite writer
-func NewSQLiteWriter(outputPath string) (*SQLiteWriter, error) {
-	db, err := sql.Open("sqlite3", outputPath)
-	if err != nil {
-		return nil, err
-	}
-
-	writer := &SQLiteWriter{db: db}
-
-	if err := writer.createSchema(); err != nil {
-		db.Close()
-		return nil, err
-	}
-
-	return writer, nil
-}
-
-// createSchema creates the database schema
-func (w *SQLiteWriter) createSchema() error {
-	schema := `
-	CREATE TABLE IF NOT EXISTS artifacts (
+const schema = `
+	CREATE TABLE artifacts (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		timestamp TEXT NOT NULL,
 		collector_id TEXT NOT NULL,
@@ -54,221 +35,162 @@ func (w *SQLiteWriter) createSchema() error {
 		tags TEXT DEFAULT '[]',
 		event_time TEXT
 	);
+	CREATE INDEX idx_collector_id ON artifacts(collector_id);
+	CREATE INDEX idx_artifact_type ON artifacts(artifact_type);
+	CREATE INDEX idx_hostname ON artifacts(hostname);
+	CREATE INDEX idx_timestamp ON artifacts(timestamp);
+	CREATE INDEX idx_event_time ON artifacts(event_time);
 
-	CREATE INDEX IF NOT EXISTS idx_collector_id ON artifacts(collector_id);
-	CREATE INDEX IF NOT EXISTS idx_artifact_type ON artifacts(artifact_type);
-	CREATE INDEX IF NOT EXISTS idx_hostname ON artifacts(hostname);
-	CREATE INDEX IF NOT EXISTS idx_timestamp ON artifacts(timestamp);
-	CREATE INDEX IF NOT EXISTS idx_event_time ON artifacts(event_time);
-	`
+	CREATE TABLE collector_runs (
+		collector_id TEXT PRIMARY KEY,
+		started_at TEXT NOT NULL,
+		duration_ms INTEGER NOT NULL,
+		status TEXT NOT NULL,
+		artifact_count INTEGER NOT NULL,
+		message TEXT
+	);`
 
-	_, err := w.db.Exec(schema)
-	return err
+// NewSQLiteWriter creates a new database in dir.
+func NewSQLiteWriter(dir *Dir, name string) (*SQLiteWriter, error) {
+	f, err := dir.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	f.Close()
+	path, err := dir.fixedPath(name)
+	if err != nil {
+		return nil, err
+	}
+	uri := "file:" + (&url.URL{Path: path}).EscapedPath() + "?mode=rw"
+	db, err := sql.Open("sqlite3", uri)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("PRAGMA user_version = 2; " + schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &SQLiteWriter{db: db}, nil
 }
 
-// Write writes an artifact to the SQLite database
-func (w *SQLiteWriter) Write(artifact models.Artifact) error {
-	dataJSON, err := json.Marshal(artifact.Data)
-	if err != nil {
-		return err
-	}
-
-	metadataJSON, err := json.Marshal(artifact.Metadata)
-	if err != nil {
-		return err
-	}
-
-	tagsJSON, err := json.Marshal(artifact.Tags)
-	if err != nil {
-		return err
-	}
-
-	var eventTimeStr string
-	if artifact.EventTime != nil {
-		eventTimeStr = artifact.EventTime.Format("2006-01-02T15:04:05.000Z")
-	}
-
-	query := `
-		INSERT INTO artifacts (
-			timestamp, collector_id, artifact_type, hostname, data, metadata,
-			success, error_message, requires_root, source_path, collected_at,
-			risk_score, tags, event_time
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err = w.db.Exec(
-		query,
-		artifact.Timestamp.Format("2006-01-02T15:04:05.000Z"),
-		artifact.CollectorID,
-		artifact.ArtifactType,
-		artifact.Hostname,
-		string(dataJSON),
-		string(metadataJSON),
-		artifact.Metadata.Success,
-		artifact.Metadata.ErrorMessage,
-		artifact.Metadata.RequiresRoot,
-		artifact.Metadata.SourcePath,
-		artifact.Metadata.CollectedAt,
-		artifact.RiskScore,
-		string(tagsJSON),
-		eventTimeStr,
-	)
-
-	return err
-}
-
-// WriteMany writes multiple artifacts using transaction
-func (w *SQLiteWriter) WriteMany(artifacts []models.Artifact) error {
+// inTx runs f in a transaction with a prepared statement.
+func (w *SQLiteWriter) inTx(query string, f func(*sql.Stmt) error) error {
 	tx, err := w.db.Begin()
 	if err != nil {
 		return err
 	}
-
-	stmt, err := tx.Prepare(`
-		INSERT INTO artifacts (
-			timestamp, collector_id, artifact_type, hostname, data, metadata,
-			success, error_message, requires_root, source_path, collected_at,
-			risk_score, tags, event_time
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`)
+	defer tx.Rollback() // no effect after Commit
+	stmt, err := tx.Prepare(query)
 	if err != nil {
-		tx.Rollback()
 		return err
 	}
 	defer stmt.Close()
-
-	for _, artifact := range artifacts {
-		dataJSON, err := json.Marshal(artifact.Data)
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
-
-		metadataJSON, err := json.Marshal(artifact.Metadata)
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
-
-		tagsJSON, err := json.Marshal(artifact.Tags)
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
-
-		var eventTimeStr string
-		if artifact.EventTime != nil {
-			eventTimeStr = artifact.EventTime.Format("2006-01-02T15:04:05.000Z")
-		}
-
-		_, err = stmt.Exec(
-			artifact.Timestamp.Format("2006-01-02T15:04:05.000Z"),
-			artifact.CollectorID,
-			artifact.ArtifactType,
-			artifact.Hostname,
-			string(dataJSON),
-			string(metadataJSON),
-			artifact.Metadata.Success,
-			artifact.Metadata.ErrorMessage,
-			artifact.Metadata.RequiresRoot,
-			artifact.Metadata.SourcePath,
-			artifact.Metadata.CollectedAt,
-			artifact.RiskScore,
-			string(tagsJSON),
-			eventTimeStr,
-		)
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
+	if err := f(stmt); err != nil {
+		return err
 	}
-
 	return tx.Commit()
 }
 
-// UpdateArtifact updates risk_score and tags for an artifact by ID
-func (w *SQLiteWriter) UpdateArtifact(id int64, riskScore int, tags []string) error {
-	tagsJSON, err := json.Marshal(tags)
+// WriteMany stores artifacts and sets their ID. If it fails, none of
+// them is stored and none has an ID.
+func (w *SQLiteWriter) WriteMany(artifacts []models.Artifact) error {
+	ids := make([]int64, len(artifacts))
+	err := w.inTx(`
+		INSERT INTO artifacts (timestamp, collector_id, artifact_type, hostname, data, metadata,
+			success, error_message, requires_root, source_path, collected_at, risk_score, tags, event_time)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, func(stmt *sql.Stmt) error {
+		for i := range artifacts {
+			a := &artifacts[i]
+			metadata, err := json.Marshal(a.Metadata)
+			if err != nil {
+				return err
+			}
+			var event interface{} // NULL if the time is not known
+			if a.EventTime != nil {
+				event = formatTime(*a.EventTime)
+			}
+			res, err := stmt.Exec(formatTime(a.Timestamp), a.CollectorID, a.ArtifactType, a.Hostname,
+				dataJSON(a.Data), string(metadata), a.Metadata.Success, a.Metadata.ErrorMessage,
+				a.Metadata.RequiresRoot, a.Metadata.SourcePath, a.Metadata.CollectedAt, a.RiskScore, tagsJSON(a.Tags), event)
+			if err != nil {
+				return err
+			}
+			if ids[i], err = res.LastInsertId(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	_, err = w.db.Exec(
-		`UPDATE artifacts SET risk_score = ?, tags = ? WHERE id = ?`,
-		riskScore, string(tagsJSON), id,
-	)
+	for i, id := range ids {
+		artifacts[i].ID = id
+	}
+	return nil
+}
+
+// UpdateScores stores what the analysis found out about artifacts that
+// were written before.
+func (w *SQLiteWriter) UpdateScores(artifacts []models.Artifact) error {
+	return w.inTx("UPDATE artifacts SET risk_score = ?, tags = ? WHERE id = ?", func(stmt *sql.Stmt) error {
+		for _, a := range artifacts {
+			if a.ID == 0 || (a.RiskScore == 0 && len(a.Tags) == 0) {
+				continue
+			}
+			if _, err := stmt.Exec(a.RiskScore, tagsJSON(a.Tags), a.ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// WriteRun records how a collector ended and how many of its artifacts
+// are in the database. Without it the database would not show that
+// something is missing.
+func (w *SQLiteWriter) WriteRun(r models.CollectionResult, stored int) error {
+	var message interface{}
+	if r.Error != nil {
+		message = r.Error.Error()
+	}
+	_, err := w.db.Exec(`INSERT INTO collector_runs VALUES (?, ?, ?, ?, ?, ?)`,
+		r.CollectorID, formatTime(r.StartedAt), r.Duration.Milliseconds(), r.Status(), stored, message)
 	return err
 }
 
-// Close closes the SQLite writer
-func (w *SQLiteWriter) Close() error {
-	return w.db.Close()
-}
-
-// DB returns the underlying database for direct queries
-func (w *SQLiteWriter) DB() *sql.DB {
-	return w.db
-}
-
-// Query executes a SQL query and returns results
-func (w *SQLiteWriter) Query(query string, args ...interface{}) (*sql.Rows, error) {
-	return w.db.Query(query, args...)
-}
-
-// GetStats returns collection statistics
-func (w *SQLiteWriter) GetStats() (map[string]int, error) {
-	stats := make(map[string]int)
-
-	rows, err := w.db.Query(`
-		SELECT collector_id, COUNT(*) as count
-		FROM artifacts
-		GROUP BY collector_id
-	`)
-	if err != nil {
-		return nil, err
+func tagsJSON(tags []string) string {
+	if len(tags) == 0 {
+		return "[]"
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var collectorID string
-		var count int
-
-		if err := rows.Scan(&collectorID, &count); err != nil {
-			return nil, err
-		}
-
-		stats[collectorID] = count
-	}
-
-	// Total count
-	var total int
-	err = w.db.QueryRow("SELECT COUNT(*) FROM artifacts").Scan(&total)
-	if err != nil {
-		return nil, err
-	}
-	stats["total"] = total
-
-	return stats, nil
+	b, _ := json.Marshal(tags)
+	return string(b)
 }
 
-// PrintStats prints collection statistics
-func (w *SQLiteWriter) PrintStats() error {
-	stats, err := w.GetStats()
+// Close closes the database.
+func (w *SQLiteWriter) Close() error { return w.db.Close() }
+
+// PrintStats prints the number of artifacts per collector.
+func (w *SQLiteWriter) PrintStats(out io.Writer) error {
+	rows, err := w.db.Query("SELECT collector_id, count(*) FROM artifacts GROUP BY collector_id ORDER BY collector_id")
 	if err != nil {
 		return err
 	}
-
-	fmt.Println("\nCollection Statistics:")
-	fmt.Println("=====================")
-
-	total := stats["total"]
-	delete(stats, "total")
-
-	for collector, count := range stats {
-		fmt.Printf("  %-25s: %d artifacts\n", collector, count)
+	defer rows.Close()
+	fmt.Fprintln(out, "\nCollection Statistics:")
+	fmt.Fprintln(out, "=====================")
+	total := 0
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return err
+		}
+		total += n
+		fmt.Fprintf(out, "  %-25s: %d artifacts\n", id, n)
 	}
-
-	fmt.Println("---------------------")
-	fmt.Printf("  %-25s: %d artifacts\n", "TOTAL", total)
-
-	return nil
+	fmt.Fprintln(out, "---------------------")
+	fmt.Fprintf(out, "  %-25s: %d artifacts\n", "TOTAL", total)
+	return rows.Err()
 }
