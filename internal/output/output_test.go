@@ -195,6 +195,7 @@ func TestTimelineNamesTheMeaningOfTheTime(t *testing.T) {
 		// The shell did not store a time. The command did not run at
 		// the moment of the collection.
 		"zsh_history2026-01-02T09:04:05.678000+00:00": "Collection Time",
+
 		"recent_file" + at:     "File Modified",
 		"install_log" + at:     "File Modified",
 		"running_process" + at: "Process Started",
